@@ -7,11 +7,12 @@ This directory houses the local distilled language models utilized by OmniScript
 ## 1. Model Overview: `omni-coder.gguf`
 
 - **Filename**: `omni-coder.gguf`
-- **Format**: GGUF v3 (Quantized weights optimized for in-process Candle inference on CPU AVX2/NEON and CUDA).
-- **Footprint**: ~1.07 GB (1,125,050,080 bytes).
-- **SHA-256**: `70a3e3191072ad5aee3fbd52c95f3ec976eb40215cad92344ce322def42aaf66`
-- **Base Architecture**: 1.5B Parameter Code LLM (Qwen2.5-Coder derivative).
-- **Quantization Level**: Imatrix-calibrated 5-bit mixed block quantization (`Q5_K_M`: 168 `Q5_K`, 29 `Q6_K`, 141 `F32` tensors).
+- **Format**: GGUF v3 (Quantized weights optimized for in-process pure-Rust AVX2/NEON inference in [`gguf_native.rs`](../crates/omni_engine/src/gguf_native.rs)).
+- **Footprint**: ~292 MiB (`305,761,664` bytes — **69.0% smaller** than the original 941 MiB 1.5B baseline).
+- **SHA-256**: `cb718241f0755d247d665612b8d35c6fc8004278477e9d5c8f8fe276cbb76727`
+- **Base Architecture**: `490.8M` parameter surgically pruned & KD-distilled Qwen2.5-Coder derivative (`20` layers, `d_model=1536`, `d_ff=3584`, `vocab=32,768` BPE-closed).
+- **Quantization Level**: Imatrix-calibrated `Q4_K_M` (`4.97 BPW` mixed `Q4_K` + `Q6_K` on `ffn_down`/`attn_v`).
+- **Research & Benchmarks**: See [`RESEARCH_NOTES.md`](./RESEARCH_NOTES.md) and [`scripts/model_re/`](../scripts/model_re/).
 
 ---
 
@@ -40,11 +41,11 @@ flowchart TD
 
 ## 3. Placement & Download
 
-### Direct Download from Release v0.2.0
+### Direct Download from Release v0.5.0
 To download the compiled model weights into the `models/` directory:
 ```bash
 mkdir -p models
-curl -L -o models/omni-coder.gguf https://github.com/actes2/omniscript/releases/download/v0.2.0/omni-coder.gguf
+curl -L -o models/omni-coder.gguf https://github.com/actes2/omnic/releases/download/v0.5.0/omni-coder.gguf
 ```
 
 You can customize the model directory path via the environment variable:
