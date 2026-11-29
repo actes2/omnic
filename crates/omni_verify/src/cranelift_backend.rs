@@ -1483,6 +1483,17 @@ impl<'a, M: Module> LowerCtx<'a, M> {
             let lookup_sym = if sym == "llvm.pow.f64" { "pow" } else { sym };
             if let Some((fid, sig)) = self.func_ids.get(lookup_sym).or_else(|| self.func_ids.get(sym)).cloned() {
                 if arg_vals.len() != sig.params.len() {
+                    if sym.starts_with("__omni_") {
+                        return Err(syntax_err(
+                            line_no,
+                            format!(
+                                "Arity mismatch: '@{}' expects {} argument(s), got {}",
+                                sym,
+                                sig.params.len(),
+                                arg_vals.len()
+                            ),
+                        ));
+                    }
                     // Variadic call (e.g. `printf(fmt, 42)`): emit indirect call with exact call-site signature
                     let fref = self.module.declare_func_in_func(fid, builder.func);
                     let faddr = builder.ins().func_addr(self.ptr_ty, fref);

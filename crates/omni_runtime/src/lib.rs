@@ -1,5 +1,9 @@
 use std::path::PathBuf;
 
+/// Self-hosted bare-metal Thompson-PikeVM regex engine LLVM IR (compiled from `omni_regex.omni`).
+/// Embedded on-demand into modules referencing `@__omni_regex_*` with zero external libc/PCRE2 dependencies.
+pub const OMNI_REGEX_IR: &str = include_str!("omni_regex_ir.ll");
+
 /// Returns the canonical LLVM target triple of the current host machine (Linux, macOS, Windows).
 pub fn host_target_triple() -> &'static str {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -99,7 +103,31 @@ declare i64 @__omni_str_find(i8*, i8*)
 declare i8* @__omni_str_upper(i8*)
 declare i8* @__omni_str_lower(i8*)
 declare i8* @__omni_str_trim(i8*)
+declare i8* @__omni_str_strip(i8*, i8*, i64)
+declare i8* @__omni_str_remove_affix(i8*, i8*, i64)
+declare i64 @__omni_str_rfind(i8*, i8*)
+declare i64 @__omni_str_count(i8*, i8*)
+declare i8* @__omni_str_case_op(i8*, i64)
+declare i64 @__omni_str_is_class(i8*, i64)
+declare i8* @__omni_type_name(i64)
+declare i64 @__omni_ptr_kind(i8*)
+declare i64 @__omni_is_truthy(i64)
+declare i8* @__omni_slice_elem_type(i8*, i64)
 declare i8* @__omni_str_replace(i8*, i8*, i8*)
+declare i8* @__omni_str_percent_fmt(i8*, i64)
+declare i8* @__omni_str_partition(i8*, i8*)
+declare i8* @__omni_str_rpartition(i8*, i8*)
+declare i8* @__omni_str_join(i8*, i8*)
+declare i8* @__omni_bytes_from_any(i64)
+declare i64 @__omni_any_to_int(i64, i64)
+declare i64 @__omni_str_find_from(i8*, i8*, i64)
+declare i8* @__omni_map_copy(i8*)
+declare i8* @__omni_slice_copy(i8*)
+declare void @__omni_slice_extend(i8*, i8*)
+declare i8* @__omni_pairs_keys(i8*)
+declare i8* @__omni_pairs_vals(i8*)
+declare i8* @__omni_dict_from_pairs(i8*)
+declare i64 @__omni_str_isascii(i8*)
 declare i8* @__omni_str_split(i8*, i8*)
 declare i8* @__omni_str_to_chars(i8*)
 declare i8* @__omni_int_to_str(i64)
@@ -108,6 +136,7 @@ declare double @__omni_c_str_to_f64(i8*)
 declare i64 @__omni_c_str_to_i64(i8*)
 declare void @__omni_sleep_s(i64)
 declare void @__omni_sleep_ms(i64)
+declare i64 @__omni_time_now_ms()
 declare i64 @__omni_random_int()
 declare i64 @__omni_random_range(i64, i64)
 declare i64 @__omni_ipow64(i64, i64)
@@ -159,13 +188,19 @@ declare i8* @__omni_fiber_run_on_main_stack(i8* (i8*)*, i8*)
 ; Polyglot Collections (Slices / Lists)
 declare i8* @__omni_slice_create(i64)
 declare void @__omni_slice_append(i8*, i64)
+declare void @__omni_slice_append_typed(i8*, i64, i64)
+declare i64 @__omni_slice_get_kind(i8*, i64)
+declare void @__omni_slice_print_at(i8*, i64)
 declare i64 @__omni_slice_get(i8*, i64)
 declare void @__omni_slice_set(i8*, i64, i64)
 declare i64 @__omni_slice_len(i8*)
 declare i64 @__omni_slice_pop(i8*)
 declare i8* @__omni_slice_subslice(i8*, i64, i64, i64, i64, i64)
 declare i64 @__omni_slice_contains(i8*, i64, i64)
+declare void @__omni_slice_set_flags(i8*, i64)
 declare void @__omni_slice_print(i8*)
+declare i8* @__omni_slice_concat(i8*, i8*)
+declare void @__omni_slice_insert(i8*, i64, i64)
 declare void @__omni_slice_destroy(i8*)
 
 ; Polyglot Collections (Hash Maps / Dicts)
@@ -236,6 +271,11 @@ declare i32 @__omni_os_socket_connect(i32, i8*, i32)
 declare i8* @__omni_os_socket_getpeername(i32)
 declare i32 @__omni_os_socket_send(i32, i8*)
 declare i8* @__omni_os_socket_recv(i32, i32)
+declare i64 @__omni_os_tcp_connect(i64, i64)
+declare i8* @__omni_tls_wrap(i64, i64)
+declare i64 @__omni_tls_send(i64, i64)
+declare i8* @__omni_tls_recv(i64, i64)
+declare void @__omni_tls_close(i64, i64)
 declare i8* @__omni_os_pipe_pair()
 
 ; Universal Growable Byte Buffer & File I/O (Self-Hosting & Systems Primitives)
@@ -300,7 +340,38 @@ pub fn jit_runtime_symbols() -> Vec<(&'static str, *const u8)> {
         fn __omni_str_upper(s: *const i8) -> *mut i8;
         fn __omni_str_lower(s: *const i8) -> *mut i8;
         fn __omni_str_trim(s: *const i8) -> *mut i8;
+        fn __omni_str_strip(s: *const i8, chars: *const i8, mode: i64) -> *mut i8;
+        fn __omni_str_remove_affix(s: *const i8, affix: *const i8, is_suffix: i64) -> *mut i8;
+        fn __omni_str_rfind(h: *const i8, n: *const i8) -> i64;
+        fn __omni_str_count(h: *const i8, n: *const i8) -> i64;
+        fn __omni_str_case_op(s: *const i8, op: i64) -> *mut i8;
+        fn __omni_str_is_class(s: *const i8, cls: i64) -> i64;
+        fn __omni_type_name(tag: i64) -> *const i8;
+        fn __omni_ptr_kind(p: *const u8) -> i64;
+        fn __omni_is_truthy(v: i64) -> i64;
+        fn __omni_slice_elem_type(s: *mut u8, idx: i64) -> *const i8;
         fn __omni_str_replace(s: *const i8, a: *const i8, b: *const i8) -> *mut i8;
+        fn __omni_str_percent_fmt(fmt: *const i8, arg: i64) -> *mut i8;
+        fn __omni_str_partition(s: *const i8, sep: *const i8) -> *mut u8;
+        fn __omni_str_rpartition(s: *const i8, sep: *const i8) -> *mut u8;
+        fn __omni_str_join(sep: *const i8, slice: *mut u8) -> *mut i8;
+        fn __omni_bytes_from_any(val: i64) -> *mut i8;
+        fn __omni_any_to_int(val: i64, base: i64) -> i64;
+        fn __omni_str_find_from(haystack: *const i8, needle: *const i8, start: i64) -> i64;
+        fn __omni_map_copy(src: *mut u8) -> *mut u8;
+        fn __omni_slice_copy(src: *mut u8) -> *mut u8;
+        fn __omni_slice_extend(dst: *mut u8, src: *mut u8);
+        fn __omni_pairs_keys(pairs: *mut u8) -> *mut u8;
+        fn __omni_pairs_vals(pairs: *mut u8) -> *mut u8;
+        fn __omni_dict_from_pairs(src: *mut u8) -> *mut u8;
+        fn __omni_str_isascii(s: *const i8) -> i64;
+        fn __omni_os_tcp_connect(host: i64, port: i64) -> i64;
+        fn __omni_tls_wrap(fd: i64, host: i64) -> *mut u8;
+        fn __omni_tls_send(ssl: i64, data: i64) -> i64;
+        fn __omni_tls_recv(ssl: i64, max_bytes: i64) -> *mut i8;
+        fn __omni_tls_close(ssl: i64, fd: i64);
+        fn __omni_slice_concat(a: *mut u8, b: *mut u8) -> *mut u8;
+        fn __omni_slice_insert(s: *mut u8, idx: i64, val: i64);
         fn __omni_str_split(s: *const i8, d: *const i8) -> *mut u8;
         fn __omni_str_to_chars(s: *const i8) -> *mut u8;
         fn __omni_int_to_str(v: i64) -> *mut i8;
@@ -309,6 +380,7 @@ pub fn jit_runtime_symbols() -> Vec<(&'static str, *const u8)> {
         fn __omni_c_str_to_i64(s: *const i8) -> i64;
         fn __omni_sleep_s(s: i64);
         fn __omni_sleep_ms(ms: i64);
+        fn __omni_time_now_ms() -> i64;
         fn __omni_random_int() -> i64;
         fn __omni_random_range(lo: i64, hi: i64) -> i64;
         fn __omni_ipow64(base: i64, exp: i64) -> i64;
@@ -350,12 +422,16 @@ pub fn jit_runtime_symbols() -> Vec<(&'static str, *const u8)> {
 
         fn __omni_slice_create(cap: i64) -> *mut u8;
         fn __omni_slice_append(s: *mut u8, v: i64);
+        fn __omni_slice_append_typed(s: *mut u8, v: i64, kind: i64);
+        fn __omni_slice_get_kind(s: *mut u8, idx: i64) -> i64;
+        fn __omni_slice_print_at(s: *mut u8, idx: i64);
         fn __omni_slice_get(s: *mut u8, idx: i64) -> i64;
         fn __omni_slice_set(s: *mut u8, idx: i64, v: i64);
         fn __omni_slice_len(s: *mut u8) -> i64;
         fn __omni_slice_pop(s: *mut u8) -> i64;
         fn __omni_slice_subslice(s: *mut u8, a: i64, b: i64, c: i64, d: i64, e: i64) -> *mut u8;
         fn __omni_slice_contains(s: *mut u8, v: i64, is_str: i64) -> i64;
+        fn __omni_slice_set_flags(s: *mut u8, flags: i64);
         fn __omni_slice_print(s: *mut u8);
         fn __omni_slice_destroy(s: *mut u8);
 
@@ -469,7 +545,38 @@ pub fn jit_runtime_symbols() -> Vec<(&'static str, *const u8)> {
         ("__omni_str_upper", __omni_str_upper as *const u8),
         ("__omni_str_lower", __omni_str_lower as *const u8),
         ("__omni_str_trim", __omni_str_trim as *const u8),
+        ("__omni_str_strip", __omni_str_strip as *const u8),
+        ("__omni_str_remove_affix", __omni_str_remove_affix as *const u8),
+        ("__omni_str_rfind", __omni_str_rfind as *const u8),
+        ("__omni_str_count", __omni_str_count as *const u8),
+        ("__omni_str_case_op", __omni_str_case_op as *const u8),
+        ("__omni_str_is_class", __omni_str_is_class as *const u8),
+        ("__omni_type_name", __omni_type_name as *const u8),
+        ("__omni_ptr_kind", __omni_ptr_kind as *const u8),
+        ("__omni_is_truthy", __omni_is_truthy as *const u8),
+        ("__omni_slice_elem_type", __omni_slice_elem_type as *const u8),
         ("__omni_str_replace", __omni_str_replace as *const u8),
+        ("__omni_str_percent_fmt", __omni_str_percent_fmt as *const u8),
+        ("__omni_str_partition", __omni_str_partition as *const u8),
+        ("__omni_str_rpartition", __omni_str_rpartition as *const u8),
+        ("__omni_str_join", __omni_str_join as *const u8),
+        ("__omni_bytes_from_any", __omni_bytes_from_any as *const u8),
+        ("__omni_any_to_int", __omni_any_to_int as *const u8),
+        ("__omni_str_find_from", __omni_str_find_from as *const u8),
+        ("__omni_map_copy", __omni_map_copy as *const u8),
+        ("__omni_slice_copy", __omni_slice_copy as *const u8),
+        ("__omni_slice_extend", __omni_slice_extend as *const u8),
+        ("__omni_pairs_keys", __omni_pairs_keys as *const u8),
+        ("__omni_pairs_vals", __omni_pairs_vals as *const u8),
+        ("__omni_dict_from_pairs", __omni_dict_from_pairs as *const u8),
+        ("__omni_str_isascii", __omni_str_isascii as *const u8),
+        ("__omni_os_tcp_connect", __omni_os_tcp_connect as *const u8),
+        ("__omni_tls_wrap", __omni_tls_wrap as *const u8),
+        ("__omni_tls_send", __omni_tls_send as *const u8),
+        ("__omni_tls_recv", __omni_tls_recv as *const u8),
+        ("__omni_tls_close", __omni_tls_close as *const u8),
+        ("__omni_slice_concat", __omni_slice_concat as *const u8),
+        ("__omni_slice_insert", __omni_slice_insert as *const u8),
         ("__omni_str_split", __omni_str_split as *const u8),
         ("__omni_str_to_chars", __omni_str_to_chars as *const u8),
         ("__omni_int_to_str", __omni_int_to_str as *const u8),
@@ -478,6 +585,7 @@ pub fn jit_runtime_symbols() -> Vec<(&'static str, *const u8)> {
         ("__omni_c_str_to_i64", __omni_c_str_to_i64 as *const u8),
         ("__omni_sleep_s", __omni_sleep_s as *const u8),
         ("__omni_sleep_ms", __omni_sleep_ms as *const u8),
+        ("__omni_time_now_ms", __omni_time_now_ms as *const u8),
         ("__omni_random_int", __omni_random_int as *const u8),
         ("__omni_random_range", __omni_random_range as *const u8),
         ("__omni_ipow64", __omni_ipow64 as *const u8),
@@ -514,12 +622,16 @@ pub fn jit_runtime_symbols() -> Vec<(&'static str, *const u8)> {
         ("__omni_fiber_run_on_main_stack", __omni_fiber_run_on_main_stack as *const u8),
         ("__omni_slice_create", __omni_slice_create as *const u8),
         ("__omni_slice_append", __omni_slice_append as *const u8),
+        ("__omni_slice_append_typed", __omni_slice_append_typed as *const u8),
+        ("__omni_slice_get_kind", __omni_slice_get_kind as *const u8),
+        ("__omni_slice_print_at", __omni_slice_print_at as *const u8),
         ("__omni_slice_get", __omni_slice_get as *const u8),
         ("__omni_slice_set", __omni_slice_set as *const u8),
         ("__omni_slice_len", __omni_slice_len as *const u8),
         ("__omni_slice_pop", __omni_slice_pop as *const u8),
         ("__omni_slice_subslice", __omni_slice_subslice as *const u8),
         ("__omni_slice_contains", __omni_slice_contains as *const u8),
+        ("__omni_slice_set_flags", __omni_slice_set_flags as *const u8),
         ("__omni_slice_print", __omni_slice_print as *const u8),
         ("__omni_slice_destroy", __omni_slice_destroy as *const u8),
         ("__omni_map_create", __omni_map_create as *const u8),
@@ -612,6 +724,9 @@ pub fn with_argv_slice<R>(args: &[String], f: impl FnOnce(u64) -> R) -> R {
     extern "C" {
         fn __omni_slice_create(cap: i64) -> *mut u8;
         fn __omni_slice_append(s: *mut u8, v: i64);
+        fn __omni_slice_append_typed(s: *mut u8, v: i64, kind: i64);
+        fn __omni_slice_get_kind(s: *mut u8, idx: i64) -> i64;
+        fn __omni_slice_print_at(s: *mut u8, idx: i64);
         fn __omni_slice_destroy(s: *mut u8);
     }
     let cstrings: Vec<std::ffi::CString> = args

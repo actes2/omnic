@@ -1121,9 +1121,9 @@ impl OmniParser {
 
     pub fn new() -> Self {
         Self {
-            // Polyglot function pattern covering Python, Rust, Go, Kotlin, Swift, Julia, Nim, Ruby, Zig, Dart, JS, Lua, Java, C#, C/C++
+            // Polyglot function pattern covering Python, Rust, Go (including receiver methods), Kotlin, Swift, Julia, Nim, Ruby, Zig, Dart, JS (including export), Lua, Java, C#, C/C++
             fn_re: Regex::new(
-                r#"^(?:(?:(?:public|private|protected|internal|pub|abstract|virtual|override|inline|sealed|open|suspend)\s+)*(?:static\s+)?(?:async\s+)?(?:def|fn|func|fun|proc|function|(?:(?:[A-Z][a-zA-Z0-9_<>*&\[\]:]*|int|int32|int64|i32|i64|u32|u64|long|float|float32|float64|f32|f64|double|bool|boolean|void|char\*|auto|string|String|List\[.*?\])\s+))|(?:local\s+)?function\s+)\s*([a-zA-Z_0-9]+)\s*(?:<[^>]*>)?\s*\((.*?)\)\s*(?:->\s*(?:"[^"]*"|'[^']*'|\([^)]*\)|[a-zA-Z_0-9*&\[\]:,"' .<>]+)|::?\s*[a-zA-Z_0-9*&\[\]:.<>]+\s*|\([^)]*\)\s*|[a-zA-Z_0-9*&\[\]:.<>]+\s*)?(?::|\{|\;|\=)?$"#,
+                r#"^(?:(?:(?:public|private|protected|internal|pub(?:\s*\([^)]*\))?|export|default|unsafe|const|abstract|virtual|override|inline|sealed|open|suspend)\s+)*(?:static\s+)?(?:async\s+)?(?:def|fn|func(?:\s*\([^)]*\))?|fun|proc|function|(?:(?:[A-Z][a-zA-Z0-9_<>*&\[\]:]*|int|int32|int64|i32|i64|u32|u64|long|float|float32|float64|f32|f64|double|bool|boolean|void|char\*|auto|string|String|List\[.*?\])\s+))|(?:local\s+)?function\s+)\s*([a-zA-Z_0-9]+)\s*(?:<[^>]*>)?\s*\((.*?)\)\s*(?:->\s*(?:"[^"]*"|'[^']*'|\([^)]*\)|[a-zA-Z_0-9*&\[\]:,"' .<>|]+)|::?\s*[a-zA-Z_0-9*&\[\]:.<>|]+\s*|\([^)]*\)\s*|[a-zA-Z_0-9*&\[\]:.<>|]+\s*)?(?::|\{|\;|\=)?$"#,
             )
             .unwrap(),
             // Matches if (x > 10) {, if x > 10 {, if (a) and (b):
@@ -1134,14 +1134,14 @@ impl OmniParser {
             else_re: Regex::new(r#"^else\s*(?::|\{)?$"#).unwrap(),
             // Matches while (x > 0) {, while x > 0 {, while (f(x)) != 0:
             while_re: Regex::new(r#"^while\b\s*(.*?)\s*(?::|\{)?$"#).unwrap(),
-            // Matches for i in len(items):, for i in range(10):, for i in 10:
+            // Matches for i in len(items):, for k, v in d.items():, for (k, v) in m.iter() {
             plain_for_re: Regex::new(
-                r#"^for\s+(?:(?:int|let|var|val)\s+)?([a-zA-Z_0-9]+)\s+in\s+(?:range\s*\(\s*(.+?)\s*\)|(.+?))\s*(?::|\{)?$"#,
+                r#"^for\s+(?:(?:int|let|var|val|const|auto&?|const\s+auto&?)\s+)?([\(\[]?\s*[a-zA-Z_][a-zA-Z_0-9]*(?:\s*,\s*[a-zA-Z_][a-zA-Z_0-9]*)?\s*[\)\]]?)\s+(?:in|of)\s+(?:range\s*\(\s*(.+?)\s*\)|(.+?))\s*(?::|\{)?$"#,
             )
             .unwrap(),
-            // Matches for (i in 10), for (i in items)
+            // Matches for (i in 10), for (const [k, v] of Object.entries(m)), for (auto& [k, v] : m)
             paren_for_re: Regex::new(
-                r#"^for\s*\(\s*(?:(?:int|let|var|val)\s+)?([a-zA-Z_0-9]+)\s+in\s+(?:range\s*\(\s*(.+?)\s*\)|(.+?))\s*\)\s*(?::|\{)?$"#,
+                r#"^for\s*\(\s*(?:(?:int|let|var|val|const|auto&?|const\s+auto&?)\s+)?([\(\[]?\s*[a-zA-Z_][a-zA-Z_0-9]*(?:\s*,\s*[a-zA-Z_][a-zA-Z_0-9]*)?\s*[\)\]]?)\s+(?:in|of|:)\s+(?:range\s*\(\s*(.+?)\s*\)|(.+?))\s*\)\s*(?::|\{)?$"#,
             )
             .unwrap(),
             // Matches for (int i = 0; i < 10; i++) {
@@ -1160,7 +1160,7 @@ impl OmniParser {
             walrus_assign_re: Regex::new(r#"^([a-zA-Z_0-9]+)\s*:=\s*(.+?)\s*;?$"#).unwrap(),
             // Matches x = 5, int x = 0, let count = 10, let mut acc = 20, let total: i64 = 0, self.val = 20, var y = 2, User u = new User(...)
             assign_re: Regex::new(
-                r#"^(?:(let(?:\s+mut)?|const|var|val|[A-Z][a-zA-Z0-9_<>*&]*|int|int32|int64|float|double|bool|boolean|String|string|auto)\s+)?([a-zA-Z_0-9]+(?:\.[a-zA-Z_0-9]+)*)(?:\s*:\s*[a-zA-Z_0-9*&<>\[\]]+)?\s*=\s*(.+?)\s*;?$"#,
+                r#"^(?:(let(?:\s+mut)?|const|var|val|[A-Z][a-zA-Z0-9_<>*&]*|int|int32|int64|float|double|bool|boolean|String|string|auto)\s+)?([a-zA-Z_0-9]+(?:\.[a-zA-Z_0-9]+)*)(?:\s*:\s*[a-zA-Z_0-9*&<>\[\]]+(?:\s*\|\s*[a-zA-Z_0-9*&<>\[\]]+)*)?\s*=\s*(.+?)\s*;?$"#,
             )
             .unwrap(),
             // Matches ch := make(chan int, 8), ch = Channel(10), let ch = Chan(4)
@@ -1317,7 +1317,10 @@ impl OmniParser {
                 if prev_was_ident {
                     return false;
                 }
-                prev_was_ident = true;
+                prev_was_ident = !(tok.ends_with(',')
+                    || tok.ends_with(')')
+                    || tok.ends_with(']')
+                    || tok.ends_with(':'));
             } else {
                 prev_was_ident = false;
             }
@@ -1641,7 +1644,7 @@ impl OmniParser {
 
                 // Full-line Assembly/Lisp/INI `;`, Erlang/Prolog/MATLAB/LaTeX `%`, Fortran `! `, BASIC/Batch `REM `
                 let is_bol_rem = (line_trimmed.len() >= 4
-                    && line_trimmed[..3].eq_ignore_ascii_case("rem")
+                    && line_trimmed.as_bytes()[..3].eq_ignore_ascii_case(b"rem")
                     && line_trimmed.as_bytes()[3].is_ascii_whitespace())
                     || line_trimmed.eq_ignore_ascii_case("rem");
                 let is_bol_fortran = rest.starts_with("! ") || rest.starts_with("!\t") || rest.starts_with("!!");
@@ -1839,7 +1842,8 @@ impl OmniParser {
             }
 
             // 5b. Hash `#` comment (Python, Ruby, Bash, Perl, YAML, TOML, R, Elixir, Julia, Shebang `#!`)
-            if b == b'#' {
+            // Preserve C/C++ `#include` directives so the polyglot C-frontier driller can ingest them.
+            if b == b'#' && !(at_line_start && rest.starts_with("#include")) {
                 let trim_len = out.trim_end_matches(|c: char| c == ' ' || c == '\t').len();
                 if !at_line_start {
                     out.truncate(trim_len);
@@ -1956,8 +1960,12 @@ impl OmniParser {
             } else if b == b'`' && !in_single && !in_double {
                 in_backtick = !in_backtick;
             } else if !in_single && !in_double && !in_backtick {
+                if !line.is_char_boundary(i) {
+                    i += 1;
+                    continue;
+                }
                 let rest = &line[i..];
-                if b == b'#' && !rest.starts_with("#[") && !rest.starts_with("#![") {
+                if b == b'#' && !rest.starts_with("#[") && !rest.starts_with("#![") && !rest.starts_with("#include") {
                     return line[..i].trim_end();
                 }
                 if rest.starts_with("//") && !rest.starts_with("//=") {
@@ -2005,6 +2013,10 @@ impl OmniParser {
         }
         if i >= tokens.len() {
             return None;
+        }
+        // Go `type Foo struct` / `type Bar interface`
+        if tokens[i] == "type" && i + 2 < tokens.len() && (tokens[i + 2] == "struct" || tokens[i + 2] == "interface") {
+            return Some((tokens[i + 2].to_string(), tokens[i + 1].to_string(), Vec::new()));
         }
         let kind = tokens[i];
         if kind != "class" && kind != "interface" && kind != "struct" {
@@ -2486,8 +2498,53 @@ impl OmniParser {
                 }
             }
 
-            // 8. Python single-line suites: `else: exit()`, `except: exit()`, `except: pass`
-            if let Some(pos) = line_str.find(':') {
+            // 8. Python single-line suites: `else: exit()`, `except: exit()`, `if x[:2] == '//': return 1`
+            // Find the first top-level `:` outside quotes and `()`/`[]`/`{}` so slice colons (`url[:2]`) are never split.
+            let top_colon_pos = {
+                let mut p_d = 0i32;
+                let mut b_d = 0i32;
+                let mut c_d = 0i32;
+                let mut in_s = false;
+                let mut in_d = false;
+                let mut esc = false;
+                let mut found = None;
+                for (ci, ch) in line_str.char_indices() {
+                    if esc {
+                        esc = false;
+                        continue;
+                    }
+                    if ch == '\\' && (in_s || in_d) {
+                        esc = true;
+                        continue;
+                    }
+                    if ch == '\'' && !in_d {
+                        in_s = !in_s;
+                        continue;
+                    }
+                    if ch == '"' && !in_s {
+                        in_d = !in_d;
+                        continue;
+                    }
+                    if in_s || in_d {
+                        continue;
+                    }
+                    match ch {
+                        '(' => p_d += 1,
+                        ')' => p_d -= 1,
+                        '[' => b_d += 1,
+                        ']' => b_d -= 1,
+                        '{' => c_d += 1,
+                        '}' => c_d -= 1,
+                        ':' if p_d == 0 && b_d == 0 && c_d == 0 => {
+                            found = Some(ci);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                found
+            };
+            if let Some(pos) = top_colon_pos {
                 let head = line_str[..=pos].trim();
                 let tail = line_str[pos + 1..].trim();
                 if !tail.is_empty() {
@@ -2497,7 +2554,7 @@ impl OmniParser {
                         || head.starts_with("elif ")
                         || head.starts_with("except:")
                         || head.starts_with("except ")
-                        || (head.starts_with("if ") && !head[3..].contains('"') && !head[3..].contains('\''));
+                        || head.starts_with("if ");
                     if is_suite_head {
                         out_lines.push(format!("{}{}", current_indent, head));
                         out_lines.push(format!("{}    {}", current_indent, tail));
@@ -2523,6 +2580,81 @@ impl OmniParser {
 
     /// Parse a polyglot decorator / annotation / attribute line (`@expr`, `#[attr]`, `[Attr]`)
     /// into a structured `AnnotationDef` without framework-specific assumptions.
+    fn try_synthesize_namedtuple_class(target: &str, expr: &str) -> Option<ClassDef> {
+        let t = target.trim();
+        if t.is_empty() || !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return None;
+        }
+        let e = expr.trim();
+        let lp = e.find('(')?;
+        if !e.ends_with(')') {
+            return None;
+        }
+        let callee = e[..lp].trim();
+        if callee != "namedtuple" && !callee.ends_with(".namedtuple") {
+            return None;
+        }
+        let args_str = &e[lp + 1..e.len() - 1];
+        let args = Self::split_respecting_quotes(args_str, ',');
+        if args.len() < 2 {
+            return None;
+        }
+        let fields_arg = args[1].trim();
+        let mut field_names: Vec<String> = Vec::new();
+        if (fields_arg.starts_with('\'') && fields_arg.ends_with('\''))
+            || (fields_arg.starts_with('"') && fields_arg.ends_with('"'))
+        {
+            let inner = &fields_arg[1..fields_arg.len() - 1];
+            for tok in inner.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+                let f = tok.trim();
+                if !f.is_empty() && f.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    field_names.push(f.to_string());
+                }
+            }
+        } else if (fields_arg.starts_with('[') && fields_arg.ends_with(']'))
+            || (fields_arg.starts_with('(') && fields_arg.ends_with(')'))
+        {
+            let inner = &fields_arg[1..fields_arg.len() - 1];
+            for tok in Self::split_respecting_quotes(inner, ',') {
+                let f = tok.trim().trim_matches(|c| c == '\'' || c == '"').trim();
+                if !f.is_empty() && f.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    field_names.push(f.to_string());
+                }
+            }
+        }
+        if field_names.is_empty() {
+            return None;
+        }
+        Some(ClassDef {
+            name: t.to_string(),
+            decorators: Vec::new(),
+            base_classes: Vec::new(),
+            fields: field_names
+                .into_iter()
+                .map(|name| FieldDef {
+                    name,
+                    type_hint: None,
+                    default_val: None,
+                })
+                .collect(),
+            methods: Vec::new(),
+        })
+    }
+
+    fn is_overload_stub_body(body: &[Statement]) -> bool {
+        body.iter().all(|s| match s {
+            Statement::Concrete { code, .. } => {
+                let t = code.trim();
+                t.is_empty()
+                    || t == "..."
+                    || t == "pass"
+                    || (t.starts_with('"') && t.ends_with('"'))
+                    || (t.starts_with('\'') && t.ends_with('\''))
+            }
+            _ => false,
+        })
+    }
+
     pub fn parse_annotation_line(trimmed: &str) -> Option<AnnotationDef> {
         let inner = if let Some(s) = trimmed.strip_prefix('@') {
             s.trim()
@@ -2616,13 +2748,220 @@ impl OmniParser {
                 continue;
             }
 
-            // Import directives
-            if trimmed.starts_with("import ") || trimmed.starts_with("from ") || trimmed.starts_with("use ") {
-                if let Some(directive) = omni_preamble::SymbolCarver::parse_directive(trimmed) {
-                    imports.push(directive);
+            // Skip top-level Python triple-quoted docstrings & multiline triple-quoted string literals
+            // (`"""..."""`, `r"""..."""`, `x = """\n...\n"""`, `'''...'''`) without inverting parity.
+            let tq_dq = trimmed.matches("\"\"\"").count();
+            let tq_sq = trimmed.matches("'''").count();
+            let starts_docstring = trimmed.starts_with("\"\"\"")
+                || trimmed.starts_with("r\"\"\"")
+                || trimmed.starts_with("'''")
+                || trimmed.starts_with("r'''");
+            if starts_docstring || (tq_dq % 2 == 1) || (tq_sq % 2 == 1) {
+                let delim = if tq_dq % 2 == 1 || (starts_docstring && trimmed.contains("\"\"\"")) {
+                    "\"\"\""
+                } else {
+                    "'''"
+                };
+                if trimmed.matches(delim).count() % 2 == 1 {
+                    idx += 1;
+                    while idx < raw_lines.len() && raw_lines[idx].matches(delim).count() % 2 == 0 {
+                        idx += 1;
+                    }
                 }
                 idx += 1;
                 continue;
+            }
+
+            // Go multi-line `import ( ... )` block
+            if trimmed == "import (" || trimmed.starts_with("import (") && !trimmed.contains(')') {
+                idx += 1;
+                while idx < raw_lines.len() {
+                    let il = raw_lines[idx].trim();
+                    idx += 1;
+                    if il == ")" || il.starts_with(')') {
+                        break;
+                    }
+                    if il.is_empty() || il.starts_with("//") {
+                        continue;
+                    }
+                    let (alias_opt, mod_part) = if let Some((a, m)) = il.split_once('"') {
+                        let a_t = a.trim();
+                        let m_t = m.trim_end_matches('"').trim();
+                        (if a_t.is_empty() || a_t == "_" || a_t == "." { None } else { Some(a_t.to_string()) }, m_t)
+                    } else {
+                        (None, "")
+                    };
+                    if !mod_part.is_empty() {
+                        imports.push(omni_preamble::ImportDirective::Ecosystem {
+                            ecosystem: "go".to_string(),
+                            module: mod_part.to_string(),
+                            alias: alias_opt,
+                        });
+                    }
+                }
+                continue;
+            }
+
+            // Universal polyglot C-frontier & FFI imports:
+            // - C/C++/cgo: `#include "foo.h"` / `#include <foo.h>` / `// #include <foo.h>`
+            // - Zig: `@cInclude("foo.h")` / `const x = @import("foo.zig")`
+            // - Rust: `#[link(name = "foo")]`
+            // - Python/Lua/JS FFI: `CDLL("libfoo.so")` / `LoadLibrary("...")` / `ffi.dlopen("...")`
+            {
+                let c_inc_line = trimmed.strip_prefix("//").map(|s| s.trim()).unwrap_or(trimmed);
+                if let Some(rest) = c_inc_line.strip_prefix("#include") {
+                    let arg = rest.trim();
+                    let hdr = if arg.starts_with('"') {
+                        arg.strip_prefix('"').and_then(|s| s.split('"').next())
+                    } else if arg.starts_with('<') {
+                        arg.strip_prefix('<').and_then(|s| s.split('>').next())
+                    } else {
+                        None
+                    };
+                    if let Some(h) = hdr.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                        imports.push(omni_preamble::ImportDirective::Ecosystem {
+                            ecosystem: "c".to_string(),
+                            module: h.to_string(),
+                            alias: None,
+                        });
+                    }
+                    if trimmed.starts_with("#include") {
+                        idx += 1;
+                        continue;
+                    }
+                }
+            }
+            if let Some(pos) = trimmed.find("@cInclude(") {
+                let after = &trimmed[pos + 10..];
+                if let Some(end) = after.find(')') {
+                    let h = after[..end].trim().trim_matches(|c| c == '"' || c == '\'');
+                    if !h.is_empty() {
+                        imports.push(omni_preamble::ImportDirective::Ecosystem {
+                            ecosystem: "c".to_string(),
+                            module: h.to_string(),
+                            alias: None,
+                        });
+                    }
+                }
+            }
+            if let Some(pos) = trimmed.find("@import(") {
+                let after = &trimmed[pos + 8..];
+                if let Some(end) = after.find(')') {
+                    let m = after[..end].trim().trim_matches(|c| c == '"' || c == '\'');
+                    if !m.is_empty() && m != "std" && m != "builtin" {
+                        let alias = trimmed
+                            .split_once('=')
+                            .map(|(lhs, _)| lhs.split_whitespace().last().unwrap_or("").trim().to_string())
+                            .filter(|a| !a.is_empty() && a.chars().all(|c| c.is_alphanumeric() || c == '_'));
+                        imports.push(omni_preamble::ImportDirective::Ecosystem {
+                            ecosystem: "zig".to_string(),
+                            module: m.to_string(),
+                            alias,
+                        });
+                    }
+                }
+            }
+            if let Some(pos) = trimmed.find("#[link(") {
+                let after = &trimmed[pos + 7..];
+                if let Some(n_pos) = after.find("name") {
+                    if let Some(eq_pos) = after[n_pos..].find('=') {
+                        let val = after[n_pos + eq_pos + 1..].trim();
+                        if let Some(q1) = val.strip_prefix('"') {
+                            if let Some(lib_name) = q1.split('"').next().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                                imports.push(omni_preamble::ImportDirective::Ecosystem {
+                                    ecosystem: "c".to_string(),
+                                    module: lib_name.to_string(),
+                                    alias: None,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            for ffi_pat in &["CDLL(", "LoadLibrary(", "ffi.dlopen(", "ffi.load("] {
+                if let Some(pos) = trimmed.find(ffi_pat) {
+                    let after = &trimmed[pos + ffi_pat.len()..];
+                    if let Some(end) = after.find(')') {
+                        let first_arg = after[..end].split(',').next().unwrap_or("").trim();
+                        if (first_arg.starts_with('"') && first_arg.ends_with('"'))
+                            || (first_arg.starts_with('\'') && first_arg.ends_with('\''))
+                        {
+                            let lib = &first_arg[1..first_arg.len() - 1];
+                            if !lib.is_empty() {
+                                let alias = trimmed
+                                    .split_once('=')
+                                    .map(|(lhs, _)| lhs.split_whitespace().last().unwrap_or("").trim().to_string())
+                                    .filter(|a| !a.is_empty() && a.chars().all(|c| c.is_alphanumeric() || c == '_'));
+                                imports.push(omni_preamble::ImportDirective::Ecosystem {
+                                    ecosystem: "c".to_string(),
+                                    module: lib.to_string(),
+                                    alias,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Import directives (including Rust `pub use`, JS `import { ... } from '...'`, `require('...')`, Rust `mod foo;`)
+            if trimmed.starts_with("import ")
+                || trimmed.starts_with("from ")
+                || trimmed.starts_with("use ")
+                || trimmed.starts_with("pub use ")
+            {
+                let norm_imp = trimmed.strip_prefix("pub ").unwrap_or(trimmed);
+                if let Some(directive) = omni_preamble::SymbolCarver::parse_directive(norm_imp) {
+                    imports.push(directive);
+                } else if norm_imp.starts_with("import ") && norm_imp.contains(" from ") {
+                    if let Some((_, rhs)) = norm_imp.rsplit_once(" from ") {
+                        let m = rhs.trim().trim_end_matches(';').trim().trim_matches(|c| c == '\'' || c == '"');
+                        if !m.is_empty() {
+                            imports.push(omni_preamble::ImportDirective::Ecosystem {
+                                ecosystem: "node".to_string(),
+                                module: m.to_string(),
+                                alias: None,
+                            });
+                        }
+                    }
+                } else if let Some(rest) = norm_imp.strip_prefix("from ") {
+                    if let Some((mod_part, _)) = rest.split_once(" import") {
+                        let m = mod_part.trim().trim_start_matches('.');
+                        if !m.is_empty() && m.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.') {
+                            imports.push(omni_preamble::ImportDirective::Ecosystem {
+                                ecosystem: "python".to_string(),
+                                module: m.to_string(),
+                                alias: None,
+                            });
+                        }
+                    }
+                    if norm_imp.contains('(') && !norm_imp.contains(')') {
+                        idx += 1;
+                        while idx < raw_lines.len() && !raw_lines[idx].contains(')') {
+                            idx += 1;
+                        }
+                    }
+                }
+                idx += 1;
+                continue;
+            }
+            if trimmed.contains("require(") {
+                if let Some(pos) = trimmed.find("require(") {
+                    let after = &trimmed[pos + 8..];
+                    if let Some(end) = after.find(')') {
+                        let m = after[..end].trim().trim_matches(|c| c == '\'' || c == '"');
+                        if !m.is_empty() {
+                            let alias = trimmed
+                                .split_once('=')
+                                .map(|(lhs, _)| lhs.split_whitespace().last().unwrap_or("").trim().to_string())
+                                .filter(|a| !a.is_empty() && a.chars().all(|c| c.is_alphanumeric() || c == '_'));
+                            imports.push(omni_preamble::ImportDirective::Ecosystem {
+                                ecosystem: "node".to_string(),
+                                module: m.to_string(),
+                                alias,
+                            });
+                        }
+                    }
+                }
             }
 
             // Struct definitions: `struct Point { ... }` or `pub struct Point { ... }`
@@ -3250,6 +3589,13 @@ impl OmniParser {
                                 });
                             }
 
+                            // Skip PEP 484 `@overload` / `@typing.overload` type-checker stubs (empty/`...`/`pass` body) so the real implementation wins
+                            if Self::is_overload_stub_body(&body)
+                                && ann.iter().any(|a| a.target_expr == "overload" || a.target_expr.ends_with(".overload"))
+                            {
+                                continue;
+                            }
+
                             class_methods.push(FunctionDef {
                                 name: method_name,
                                 is_method: !is_static,
@@ -3329,9 +3675,10 @@ impl OmniParser {
                         idx += 1;
                     }
 
-                    // Auto-discover dynamically assigned instance fields in methods (recursively traversing blocks)
+                    // Auto-discover dynamically assigned & read instance fields in methods (including mixin fields)
+                    let method_names: std::collections::HashSet<String> = class_methods.iter().map(|m| m.name.clone()).collect();
                     for m in &class_methods {
-                        Self::discover_fields_recursive(&m.body, &mut class_fields);
+                        Self::discover_fields_recursive(&m.body, &mut class_fields, &method_names);
                     }
 
                     classes.push(ClassDef {
@@ -3465,6 +3812,14 @@ impl OmniParser {
                     .filter_map(|d| Self::parse_annotation_line(d))
                     .collect();
 
+                // Skip PEP 484 `@overload` / `@typing.overload` type-checker stubs (empty/`...`/`pass` body) so the real implementation wins
+                if Self::is_overload_stub_body(&body)
+                    && annotations.iter().any(|a| a.target_expr == "overload" || a.target_expr.ends_with(".overload"))
+                {
+                    current_decorators.clear();
+                    continue;
+                }
+
                 for ann in &annotations {
                     let is_compiler_attr = matches!(
                         ann.target_expr.as_str(),
@@ -3498,6 +3853,17 @@ impl OmniParser {
 
         if !top_level_lines.is_empty() {
             let parsed_top = self.parse_block(&top_level_lines, "main", &mem_norm);
+            // Synthesize first-class `ClassDef`s for compile-time `namedtuple('Name', 'f1 f2 ...')` /
+            // `collections.namedtuple('Name', ['f1', 'f2'])` definitions so subclasses inherit exact field layouts.
+            for stmt in &parsed_top {
+                if let Statement::Assign { target, expr, .. } = stmt {
+                    if let Some(nt_cls) = Self::try_synthesize_namedtuple_class(target, expr) {
+                        if !classes.iter().any(|c| c.name == nt_cls.name) {
+                            classes.push(nt_cls);
+                        }
+                    }
+                }
+            }
             let raw_joined = top_level_lines
                 .iter()
                 .map(|(_, s)| s.as_str())
@@ -3519,11 +3885,14 @@ impl OmniParser {
             }
         }
 
-        // If top-level functions were empty but methods exist, lift methods to top-level functions
+        // If top-level functions were empty, only lift non-instance (static) methods;
+        // instance methods (`self`/`this`) are compiled on their owning ClassDef by omni_codegen.
         if functions.is_empty() {
             for cls in &classes {
                 for method in &cls.methods {
-                    functions.push(method.clone());
+                    if !method.is_method {
+                        functions.push(method.clone());
+                    }
                 }
             }
         }
@@ -3584,14 +3953,82 @@ impl OmniParser {
         })
     }
 
-    fn discover_fields_recursive(stmts: &[Statement], class_fields: &mut Vec<FieldDef>) {
+    fn scan_expr_self_fields(
+        expr: &str,
+        class_fields: &mut Vec<FieldDef>,
+        method_names: &std::collections::HashSet<String>,
+    ) {
+        let bytes = expr.as_bytes();
+        let mut i = 0;
+        let mut in_sq = false;
+        let mut in_dq = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\\' && (in_sq || in_dq) {
+                i += 2;
+                continue;
+            }
+            if b == b'\'' && !in_dq {
+                in_sq = !in_sq;
+                i += 1;
+                continue;
+            }
+            if b == b'"' && !in_sq {
+                in_dq = !in_dq;
+                i += 1;
+                continue;
+            }
+            if !in_sq && !in_dq {
+                let prefix_len = if expr[i..].starts_with("self.") {
+                    5
+                } else if expr[i..].starts_with("this.") {
+                    5
+                } else {
+                    0
+                };
+                if prefix_len > 0 && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')) {
+                    let start = i + prefix_len;
+                    let mut end = start;
+                    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                        end += 1;
+                    }
+                    if end > start {
+                        let fld_name = &expr[start..end];
+                        let next_non_ws = bytes[end..].iter().find(|c| !c.is_ascii_whitespace()).copied();
+                        if next_non_ws != Some(b'(')
+                            && !method_names.contains(fld_name)
+                            && !class_fields.iter().any(|f| f.name == fld_name)
+                        {
+                            class_fields.push(FieldDef {
+                                name: fld_name.to_string(),
+                                type_hint: Some("i64".to_string()),
+                                default_val: None,
+                            });
+                        }
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn discover_fields_recursive(
+        stmts: &[Statement],
+        class_fields: &mut Vec<FieldDef>,
+        method_names: &std::collections::HashSet<String>,
+    ) {
         for stmt in stmts {
             match stmt {
-                Statement::Assign { target, .. } => {
+                Statement::Assign { target, expr, .. } => {
                     let fld_opt = target.strip_prefix("self.").or_else(|| target.strip_prefix("this."));
                     if let Some(fld) = fld_opt {
                         let fld_name = fld.trim().to_string();
-                        if !class_fields.iter().any(|f| f.name == fld_name) {
+                        if !fld_name.is_empty()
+                            && fld_name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                            && !class_fields.iter().any(|f| f.name == fld_name)
+                        {
                             class_fields.push(FieldDef {
                                 name: fld_name,
                                 type_hint: Some("i64".to_string()),
@@ -3599,25 +4036,40 @@ impl OmniParser {
                             });
                         }
                     }
+                    Self::scan_expr_self_fields(target, class_fields, method_names);
+                    Self::scan_expr_self_fields(expr, class_fields, method_names);
                 }
-                Statement::If { then_branch, else_branch, .. } => {
-                    Self::discover_fields_recursive(then_branch, class_fields);
+                Statement::Return { expr: Some(e) } => {
+                    Self::scan_expr_self_fields(e, class_fields, method_names);
+                }
+                Statement::Print { expr } => {
+                    Self::scan_expr_self_fields(expr, class_fields, method_names);
+                }
+                Statement::If { condition, then_branch, else_branch } => {
+                    Self::scan_expr_self_fields(condition, class_fields, method_names);
+                    Self::discover_fields_recursive(then_branch, class_fields, method_names);
                     if let Some(eb) = else_branch {
-                        Self::discover_fields_recursive(eb, class_fields);
+                        Self::discover_fields_recursive(eb, class_fields, method_names);
                     }
                 }
-                Statement::WhileLoop { body, .. }
-                | Statement::ForLoop { body, .. }
-                | Statement::WithContext { body, .. } => {
-                    Self::discover_fields_recursive(body, class_fields);
+                Statement::WhileLoop { condition, body } => {
+                    Self::scan_expr_self_fields(condition, class_fields, method_names);
+                    Self::discover_fields_recursive(body, class_fields, method_names);
+                }
+                Statement::ForLoop { count, body, .. } => {
+                    Self::scan_expr_self_fields(count, class_fields, method_names);
+                    Self::discover_fields_recursive(body, class_fields, method_names);
+                }
+                Statement::WithContext { body, .. } => {
+                    Self::discover_fields_recursive(body, class_fields, method_names);
                 }
                 Statement::TryCatch { try_block, catch_clauses, finally_block } => {
-                    Self::discover_fields_recursive(try_block, class_fields);
+                    Self::discover_fields_recursive(try_block, class_fields, method_names);
                     for c in catch_clauses {
-                        Self::discover_fields_recursive(&c.body, class_fields);
+                        Self::discover_fields_recursive(&c.body, class_fields, method_names);
                     }
                     if let Some(fb) = finally_block {
-                        Self::discover_fields_recursive(fb, class_fields);
+                        Self::discover_fields_recursive(fb, class_fields, method_names);
                     }
                 }
                 _ => {}
@@ -3726,11 +4178,16 @@ impl OmniParser {
                 }
             }
 
-            // Pattern Matching: `match expr { ... }`
-            if trimmed_text.starts_with("match ") {
+            // Pattern Matching: `match expr { ... }` / `match expr:` (never hijack Python variable `match = ...`)
+            if trimmed_text.starts_with("match ")
+                && !trimmed_text["match ".len()..].trim_start().starts_with('=')
+                && (trimmed_text.ends_with('{')
+                    || trimmed_text.ends_with(':')
+                    || lines.get(i + 1).map(|(ni, _)| *ni > indent).unwrap_or(false))
+            {
                 let target = trimmed_text
                     .trim_start_matches("match ")
-                    .trim_end_matches('{')
+                    .trim_end_matches(|c| c == '{' || c == ':')
                     .trim()
                     .to_string();
 
@@ -3985,15 +4442,29 @@ impl OmniParser {
                 continue;
             }
 
-            // 3. For loop (with full Python `for ... else:` support)
+            // 3. For loop (with full Python `for ... else:` + universal destructuring support)
+            let normalize_for_var = |raw: &str| -> String {
+                let s = raw.trim().trim_start_matches(&['(', '['][..]).trim_end_matches(&[')', ']'][..]).trim();
+                if s.contains(',') {
+                    s.split(',').map(|p| p.trim()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(",")
+                } else {
+                    s.to_string()
+                }
+            };
             let for_match = if let Some(caps) = self.c_for_re.captures(text) {
                 Some((caps[1].to_string(), caps[2].trim().to_string()))
             } else if let Some(caps) = self.paren_for_re.captures(text) {
                 let cnt = caps.get(2).or_else(|| caps.get(3)).unwrap().as_str().trim().to_string();
-                Some((caps[1].to_string(), cnt))
+                Some((normalize_for_var(&caps[1]), cnt))
             } else if let Some(caps) = self.plain_for_re.captures(text) {
                 let cnt = caps.get(2).or_else(|| caps.get(3)).unwrap().as_str().trim().to_string();
-                Some((caps[1].to_string(), cnt))
+                Some((normalize_for_var(&caps[1]), cnt))
+            } else if text.starts_with("for ") && text.contains(":= range ") {
+                // Go `for k, v := range expr {` / `for k := range expr {`
+                let body_hdr = text.trim_start_matches("for ").trim().trim_end_matches('{').trim();
+                body_hdr.split_once(":= range ").map(|(lhs, rhs)| {
+                    (normalize_for_var(lhs), rhs.trim().to_string())
+                })
             } else {
                 None
             };
@@ -4219,10 +4690,11 @@ impl OmniParser {
                                 }
                                 let parse_map_key = |k_raw: &str| -> String {
                                     let kt = k_raw.trim();
-                                    if (kt.starts_with('"') && kt.ends_with('"'))
-                                        || (kt.starts_with('\'') && kt.ends_with('\''))
+                                    if kt.len() >= 2
+                                        && ((kt.starts_with('"') && kt.ends_with('"'))
+                                            || (kt.starts_with('\'') && kt.ends_with('\'')))
                                     {
-                                        return kt[1..kt.len() - 1].to_string();
+                                        return format!("\x01str:{}", &kt[1..kt.len() - 1]);
                                     }
                                     let clean_num = kt.replace('_', "");
                                     let int_opt = if let Some(h) = clean_num.strip_prefix("0x").or_else(|| clean_num.strip_prefix("0X")) {
@@ -4504,23 +4976,143 @@ impl OmniParser {
                 continue;
             }
 
-            // 8. Standard Assignment (e.g. `x = 5`, `int count = 10`, `let count = 0`)
+            // 8. Standard Assignment (e.g. `x = 5`, `int count = 10`, `let count = 0`,
+            //    and chained assignments `a = b = c = expr` / `self.headers = self.msg = None`)
             if let Some(caps) = self.assign_re.captures(text) {
                 let is_scoped = caps.get(1).is_some();
+                let first_target = caps[2].trim().to_string();
                 let clean_expr = caps[3].trim().trim_end_matches(';').trim().to_string();
-                stmts.push(Statement::Assign {
-                    target: caps[2].trim().to_string(),
-                    expr: clean_expr,
-                    idiom: IdiomFamily::Standard,
-                    is_scoped_decl: is_scoped,
-                });
+                let mut chain_targets: Vec<String> = vec![first_target];
+                let mut cur_rhs = clean_expr.as_str();
+                loop {
+                    let bytes = cur_rhs.as_bytes();
+                    let mut depth = 0i32;
+                    let mut in_sq = false;
+                    let mut in_dq = false;
+                    let mut eq_pos: Option<usize> = None;
+                    let mut idx = 0usize;
+                    while idx < bytes.len() {
+                        let b = bytes[idx];
+                        if (in_sq || in_dq) && b == b'\\' {
+                            idx += 2;
+                            continue;
+                        }
+                        if b == b'\'' && !in_dq {
+                            in_sq = !in_sq;
+                        } else if b == b'"' && !in_sq {
+                            in_dq = !in_dq;
+                        } else if !in_sq && !in_dq {
+                            match b {
+                                b'(' | b'[' | b'{' => depth += 1,
+                                b')' | b']' | b'}' => depth -= 1,
+                                b'=' if depth == 0 => {
+                                    let prev = if idx > 0 { bytes[idx - 1] } else { 0 };
+                                    let next = if idx + 1 < bytes.len() { bytes[idx + 1] } else { 0 };
+                                    if !matches!(prev, b'=' | b'!' | b'<' | b'>' | b':')
+                                        && !matches!(next, b'=' | b'>')
+                                    {
+                                        eq_pos = Some(idx);
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        idx += 1;
+                    }
+                    if let Some(p) = eq_pos {
+                        let cand_lhs = cur_rhs[..p].trim();
+                        let cand_rhs = cur_rhs[p + 1..].trim();
+                        if !cand_lhs.is_empty()
+                            && !cand_rhs.is_empty()
+                            && cand_lhs.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+                            && cand_lhs.chars().next().map(|c| c.is_alphabetic() || c == '_').unwrap_or(false)
+                        {
+                            chain_targets.push(cand_lhs.to_string());
+                            cur_rhs = cand_rhs;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if chain_targets.len() == 1 {
+                    stmts.push(Statement::Assign {
+                        target: chain_targets.pop().unwrap(),
+                        expr: clean_expr,
+                        idiom: IdiomFamily::Standard,
+                        is_scoped_decl: is_scoped,
+                    });
+                } else {
+                    let final_rhs = cur_rhs.to_string();
+                    let is_simple_lit = matches!(
+                        final_rhs.as_str(),
+                        "None" | "null" | "nil" | "True" | "False" | "true" | "false" | "\"\"" | "''" | "b\"\"" | "b''"
+                    ) || final_rhs.parse::<i64>().is_ok();
+                    let last_t = chain_targets.pop().unwrap();
+                    stmts.push(Statement::Assign {
+                        target: last_t.clone(),
+                        expr: final_rhs.clone(),
+                        idiom: IdiomFamily::Standard,
+                        is_scoped_decl: is_scoped,
+                    });
+                    for t in chain_targets.into_iter().rev() {
+                        stmts.push(Statement::Assign {
+                            target: t,
+                            expr: if is_simple_lit { final_rhs.clone() } else { last_t.clone() },
+                            idiom: IdiomFamily::Standard,
+                            is_scoped_decl: is_scoped,
+                        });
+                    }
+                }
                 i += 1;
                 continue;
             }
 
-            // 9. Go Concurrency Spawn: `go <call_or_closure>`
+            // 9. Go Concurrency Spawn: `go <call_or_closure>` (including `go func(...) { ... }(args)`)
             if text.starts_with("go ") {
                 let call_expr = text.trim_start_matches("go ").trim().to_string();
+                if let Some(after_func) = call_expr.strip_prefix("func") {
+                    let af = after_func.trim_start();
+                    if let Some(rest) = af.strip_prefix('(') {
+                        if let Some(close_p) = rest.find(')') {
+                            let raw_params = &rest[..close_p];
+                            let params: Vec<ParamDef> = Self::split_respecting_quotes(raw_params, ',')
+                                .iter()
+                                .map(|s| s.trim())
+                                .filter(|s| !s.is_empty())
+                                .map(|p| Self::parse_param(p))
+                                .collect();
+                            let anon_name = format!("__omni_go_anon_{}", i);
+                            let (nested_body, mut next_i) =
+                                self.consume_indented_block(lines, i + 1, indent, &anon_name, mem_norm);
+                            let mut invoke_args = String::new();
+                            if next_i < lines.len() {
+                                let tail = lines[next_i].1.trim();
+                                if tail.starts_with('(') && tail.ends_with(')') {
+                                    invoke_args = tail[1..tail.len() - 1].trim().to_string();
+                                    next_i += 1;
+                                }
+                            }
+                            stmts.push(Statement::LocalFnDef {
+                                func: FunctionDef {
+                                    name: anon_name.clone(),
+                                    is_method: false,
+                                    annotations: Vec::new(),
+                                    params,
+                                    return_type: None,
+                                    body: nested_body,
+                                    memory_ops: Vec::new(),
+                                },
+                            });
+                            stmts.push(Statement::GoSpawn {
+                                call_expr: format!("{}({})", anon_name, invoke_args),
+                                idiom: IdiomFamily::GoScopedDeclaration,
+                            });
+                            i = next_i;
+                            continue;
+                        }
+                    }
+                }
                 stmts.push(Statement::GoSpawn {
                     call_expr,
                     idiom: IdiomFamily::GoScopedDeclaration,
@@ -4644,6 +5236,7 @@ pub enum ExprAst {
     StrLit(String),
     Ident(String),
     ListLit(Vec<SpannedExpr>),
+    ListComp,
     MapLit(Vec<(SpannedExpr, SpannedExpr)>),
     Unary {
         op: String,
@@ -5031,7 +5624,7 @@ fn tokenize_expr(src: &str) -> Result<Vec<LexToken<'_>>, String> {
         }
 
         // 3-character operators
-        if i + 2 < len {
+        if i + 2 < len && src.is_char_boundary(i + 3) {
             let tri = &src[i..i + 3];
             if matches!(tri, "===" | "!==" | ">>>" | "..." | "..=") {
                 if tri == "..." || tri == "..=" {
@@ -5048,7 +5641,7 @@ fn tokenize_expr(src: &str) -> Result<Vec<LexToken<'_>>, String> {
         }
 
         // 2-character operators
-        if i + 1 < len {
+        if i + 1 < len && src.is_char_boundary(i + 2) {
             let duo = &src[i..i + 2];
             if duo == ".." && bracket_depth > 0 {
                 tokens.push(LexToken {
@@ -5319,15 +5912,39 @@ impl<'a> PrattParser<'a> {
                 span: tok.span,
             }),
             LexTokenKind::LParen => {
+                let start = tok.span.0;
                 if let Some(next_tok) = self.peek() {
                     if next_tok.kind == LexTokenKind::RParen {
-                        return Err("empty tuple '()' is not a scalar expression".to_string());
+                        let end = next_tok.span.1;
+                        self.pos += 1;
+                        return Ok(SpannedExpr {
+                            node: ExprAst::ListLit(Vec::new()),
+                            span: (start, end),
+                        });
                     }
                 }
                 let mut inner = self.parse_bp(0)?;
-                // Reject tuples `(a, b)` so tuple handling / Pipe destructuring is untouched
                 if matches!(self.peek().map(|t| &t.kind), Some(LexTokenKind::Comma)) {
-                    return Err("tuple literal is not a scalar expression".to_string());
+                    let mut elems = vec![inner];
+                    while matches!(self.peek().map(|t| &t.kind), Some(LexTokenKind::Comma)) {
+                        self.pos += 1;
+                        if let Some(after) = self.peek() {
+                            if after.kind == LexTokenKind::RParen {
+                                let end = after.span.1;
+                                self.pos += 1;
+                                return Ok(SpannedExpr {
+                                    node: ExprAst::ListLit(elems),
+                                    span: (start, end),
+                                });
+                            }
+                        }
+                        elems.push(self.parse_bp(0)?);
+                    }
+                    let rp = self.expect_kind(&LexTokenKind::RParen)?;
+                    return Ok(SpannedExpr {
+                        node: ExprAst::ListLit(elems),
+                        span: (start, rp.span.1),
+                    });
                 }
                 let rp = self.expect_kind(&LexTokenKind::RParen)?;
                 inner.span = (tok.span.0, rp.span.1);
@@ -5348,9 +5965,29 @@ impl<'a> PrattParser<'a> {
                 }
                 loop {
                     let elem = self.parse_bp(0)?;
-                    // Reject Python list comprehensions `[x for x in items]` so LLM escalation can handle them
+                    // Python list comprehension `[expr for var in items (if cond)?]`
                     if matches!(self.peek().map(|t| t.text), Some("for")) {
-                        return Err("list comprehension requires non-literal lowering".to_string());
+                        let mut depth = 1usize;
+                        while let Some(t) = self.peek() {
+                            let end = t.span.1;
+                            match t.kind {
+                                LexTokenKind::LBracket => depth += 1,
+                                LexTokenKind::RBracket => {
+                                    depth -= 1;
+                                    self.pos += 1;
+                                    if depth == 0 {
+                                        return Ok(SpannedExpr {
+                                            node: ExprAst::ListComp,
+                                            span: (start, end),
+                                        });
+                                    }
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                            self.pos += 1;
+                        }
+                        return Err("unterminated list comprehension".to_string());
                     }
                     elems.push(elem);
                     match self.peek() {
@@ -5399,6 +6036,47 @@ impl<'a> PrattParser<'a> {
                 }
                 loop {
                     let k = self.parse_bp(0)?;
+                    // Python set literal (`{":", "/"}` / `{"?"}`) when first item is followed by `,` or `}`
+                    if entries.is_empty()
+                        && matches!(
+                            self.peek().map(|t| &t.kind),
+                            Some(LexTokenKind::Comma) | Some(LexTokenKind::RBrace)
+                        )
+                    {
+                        let mut set_elems = vec![k];
+                        loop {
+                            match self.peek() {
+                                Some(t) if t.kind == LexTokenKind::Comma => {
+                                    self.pos += 1;
+                                    if let Some(after) = self.peek() {
+                                        if after.kind == LexTokenKind::RBrace {
+                                            let end = after.span.1;
+                                            self.pos += 1;
+                                            return Ok(SpannedExpr {
+                                                node: ExprAst::ListLit(set_elems),
+                                                span: (start, end),
+                                            });
+                                        }
+                                    }
+                                    set_elems.push(self.parse_bp(0)?);
+                                }
+                                Some(t) if t.kind == LexTokenKind::RBrace => {
+                                    let end = t.span.1;
+                                    self.pos += 1;
+                                    return Ok(SpannedExpr {
+                                        node: ExprAst::ListLit(set_elems),
+                                        span: (start, end),
+                                    });
+                                }
+                                other => {
+                                    return Err(format!(
+                                        "expected ',' or '}}' in set literal, got {:?}",
+                                        other.map(|t| t.text)
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     self.expect_kind(&LexTokenKind::Colon)?;
                     let v = self.parse_bp(0)?;
                     entries.push((k, v));
@@ -5779,6 +6457,429 @@ impl<'a> PrattParser<'a> {
     }
 }
 
+/// Pruned, language-agnostic Reference Tree produced by `SpineForestWalker`.
+#[derive(Debug, Default, Clone)]
+pub struct ReferenceTree {
+    pub functions: Vec<FunctionDef>,
+    pub structs_and_classes: Vec<ClassDef>,
+    pub enums: Vec<EnumDef>,
+    pub module_globals: Vec<Statement>,
+    pub frontier_breadcrumbs: Vec<String>,
+    pub native_c_files: Vec<std::path::PathBuf>,
+    pub vm_extensions: Vec<std::path::PathBuf>,
+    pub visited_files: Vec<std::path::PathBuf>,
+    /// All public `(symbol_name, is_class)` exports discovered before reachability pruning (for REPL tab completion).
+    pub discovered_exports: Vec<(String, bool)>,
+}
+
+/// Harvest clean AST-only symbol references from a parsed `OmniModule` (no prose/comment splitting).
+pub fn harvest_module_seed_symbols(module: &OmniModule) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    harvest_called_symbols(&module.top_level_statements, &mut out);
+    for f in &module.functions {
+        harvest_called_symbols(&f.body, &mut out);
+    }
+    for s in &module.structs_and_classes {
+        for m in &s.methods {
+            harvest_called_symbols(&m.body, &mut out);
+        }
+    }
+    out
+}
+
+/// Unilateral, language-agnostic Discovery Forest walker.
+/// Operates exclusively over `omni_parser` ASTs + `omni_preamble::DependencyDriller::locate_module`.
+pub struct SpineForestWalker {
+    parser: OmniParser,
+    ast_cache: std::collections::HashMap<std::path::PathBuf, OmniModule>,
+    visited_modules: std::collections::HashSet<(String, String)>,
+}
+
+impl Default for SpineForestWalker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SpineForestWalker {
+    pub fn new() -> Self {
+        Self {
+            parser: OmniParser::new(),
+            ast_cache: std::collections::HashMap::new(),
+            visited_modules: std::collections::HashSet::new(),
+        }
+    }
+
+    fn parse_cached(&mut self, path: &std::path::Path, mod_name: &str) -> Option<OmniModule> {
+        if let Some(m) = self.ast_cache.get(path) {
+            return Some(m.clone());
+        }
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if !matches!(ext, "py" | "js" | "ts" | "mjs" | "cjs" | "go" | "rs" | "lua" | "java" | "cs" | "zig" | "rb" | "kt" | "swift" | "omni") {
+            return None;
+        }
+        let raw_src = std::fs::read_to_string(path).ok()?;
+        let src = if ext == "rs" {
+            raw_src.split("\n#[cfg(test)]").next().unwrap_or(&raw_src).to_string()
+        } else {
+            raw_src
+        };
+        let mut sm = self.parser.parse_module(mod_name, &src);
+        sm.functions.retain(|f| {
+            !f.annotations
+                .iter()
+                .any(|a| a.target_expr == "test" || a.raw_syntax.contains("#[test]"))
+        });
+        if ext == "go" {
+            for func in &mut sm.functions {
+                for op in &mut func.memory_ops {
+                    if let omni_mem::UnifiedMemOp::EscapeScope { symbol, .. } = op {
+                        *op = omni_mem::UnifiedMemOp::Alloc {
+                            target: symbol.clone(),
+                            size_bytes: "sizeof(GoEscape)".to_string(),
+                            is_arena: true,
+                        };
+                    }
+                }
+            }
+        }
+        self.ast_cache.insert(path.to_path_buf(), sm.clone());
+        Some(sm)
+    }
+
+    fn is_dunder_or_lifecycle(name: &str) -> bool {
+        matches!(
+            name,
+            "__init__" | "__new__" | "__del__" | "__str__" | "__repr__" | "__len__"
+                | "__iter__" | "__next__" | "__getitem__" | "__setitem__" | "__contains__"
+                | "__enter__" | "__exit__" | "__call__" | "constructor" | "new"
+        )
+    }
+
+    /// Walk a root ecosystem import across pure-source packages into a pruned `ReferenceTree`.
+    /// Stops cleanly at `NativeCAbi`, `VmNativeExtension`, and `StdlibBuiltin` leaflets.
+    pub fn walk_ecosystem_import(
+        &mut self,
+        driller: &mut omni_preamble::DependencyDriller,
+        base_dir: &std::path::Path,
+        ecosystem: &str,
+        module_name: &str,
+        alias: Option<&str>,
+        seed_symbols: &std::collections::HashSet<String>,
+    ) -> ReferenceTree {
+        const MAX_CROSS_PKG_DEPTH: usize = 3;
+        const MAX_PARSED_FILES: usize = 128;
+        const MAX_SUBMOD_FILES_PER_PKG: usize = 24;
+
+        let mut tree = ReferenceTree::default();
+        let mut queue: std::collections::VecDeque<(String, String, std::path::PathBuf, usize, String)> =
+            std::collections::VecDeque::new();
+        queue.push_back((
+            ecosystem.to_string(),
+            module_name.to_string(),
+            base_dir.to_path_buf(),
+            0,
+            module_name.to_string(),
+        ));
+
+        let mut parsed_mods: Vec<(String, OmniModule)> = Vec::new();
+        let mut seen_files: std::collections::HashSet<std::path::PathBuf> = std::collections::HashSet::new();
+        let mut parsed_count = 0usize;
+
+        while let Some((eco, mod_n, cur_base, depth, breadcrumb)) = queue.pop_front() {
+            let key = (eco.to_lowercase(), mod_n.clone());
+            if !self.visited_modules.insert(key) {
+                continue;
+            }
+            if (eco.eq_ignore_ascii_case("python") && mod_n == "re")
+                || (eco.eq_ignore_ascii_case("go") && mod_n == "regexp")
+            {
+                let sub_mod = self.parser.parse_module(&mod_n, omni_preamble::OMNI_STDLIB_REGEX_PRELUDE);
+                parsed_mods.push((mod_n.clone(), sub_mod));
+                tree.frontier_breadcrumbs
+                    .push(format!("{} -> {} [OmniRegexPrelude]", breadcrumb, mod_n));
+                continue;
+            }
+            if eco.eq_ignore_ascii_case("python") && mod_n == "socket" {
+                let sub_mod = self.parser.parse_module(&mod_n, omni_preamble::OMNI_STDLIB_SOCKET_PRELUDE);
+                parsed_mods.push((mod_n.clone(), sub_mod));
+                tree.frontier_breadcrumbs
+                    .push(format!("{} -> {} [OmniSocketPrelude]", breadcrumb, mod_n));
+                continue;
+            }
+            if eco.eq_ignore_ascii_case("python") && mod_n == "ssl" {
+                let sub_mod = self.parser.parse_module(&mod_n, omni_preamble::OMNI_STDLIB_SSL_PRELUDE);
+                parsed_mods.push((mod_n.clone(), sub_mod));
+                tree.frontier_breadcrumbs
+                    .push(format!("{} -> {} [OmniSslPrelude]", breadcrumb, mod_n));
+                continue;
+            }
+            if eco.eq_ignore_ascii_case("python") && mod_n == "functools" {
+                let sub_mod = self.parser.parse_module(&mod_n, omni_preamble::OMNI_STDLIB_FUNCTOOLS_PRELUDE);
+                parsed_mods.push((mod_n.clone(), sub_mod));
+                tree.frontier_breadcrumbs
+                    .push(format!("{} -> {} [OmniFunctoolsPrelude]", breadcrumb, mod_n));
+                continue;
+            }
+            if eco.eq_ignore_ascii_case("python") && mod_n == "time" {
+                let sub_mod = self.parser.parse_module(&mod_n, omni_preamble::OMNI_STDLIB_TIME_PRELUDE);
+                parsed_mods.push((mod_n.clone(), sub_mod));
+                tree.frontier_breadcrumbs
+                    .push(format!("{} -> {} [OmniTimePrelude]", breadcrumb, mod_n));
+                continue;
+            }
+            if eco.eq_ignore_ascii_case("go") && mod_n == "fmt" {
+                let sub_mod = self.parser.parse_module(&mod_n, omni_preamble::OMNI_STDLIB_GO_FMT_PRELUDE);
+                parsed_mods.push((mod_n.clone(), sub_mod));
+                tree.frontier_breadcrumbs
+                    .push(format!("{} -> {} [OmniGoFmtPrelude]", breadcrumb, mod_n));
+                continue;
+            }
+            if eco.eq_ignore_ascii_case("python")
+                && (mod_n == "email.parser" || mod_n == "email.message" || mod_n == "email")
+            {
+                let sub_mod = self.parser.parse_module(&mod_n, omni_preamble::OMNI_STDLIB_EMAIL_PARSER_PRELUDE);
+                parsed_mods.push((mod_n.clone(), sub_mod));
+                tree.frontier_breadcrumbs
+                    .push(format!("{} -> {} [OmniEmailParserPrelude]", breadcrumb, mod_n));
+                continue;
+            }
+            if eco.eq_ignore_ascii_case("python") && mod_n == "collections.abc" {
+                let sub_mod = self.parser.parse_module(&mod_n, omni_preamble::OMNI_STDLIB_COLLECTIONS_ABC_PRELUDE);
+                parsed_mods.push((mod_n.clone(), sub_mod));
+                tree.frontier_breadcrumbs
+                    .push(format!("{} -> {} [OmniCollectionsAbcPrelude]", breadcrumb, mod_n));
+                continue;
+            }
+            if eco.eq_ignore_ascii_case("python")
+                && (mod_n == "importlib" || mod_n.starts_with("importlib."))
+            {
+                tree.frontier_breadcrumbs
+                    .push(format!("{} -> {} [python VmRuntimeBuiltin]", breadcrumb, mod_n));
+                continue;
+            }
+            match driller.locate_module(&cur_base, &eco, &mod_n) {
+                omni_preamble::LocatedModule::StdlibBuiltin { ecosystem: be, module: bm, .. } => {
+                    tree.frontier_breadcrumbs
+                        .push(format!("{} -> {} [{} StdlibBuiltin]", breadcrumb, bm, be));
+                }
+                omni_preamble::LocatedModule::NativeCAbi { path, .. } => {
+                    if !tree.native_c_files.contains(&path) {
+                        tree.native_c_files.push(path.clone());
+                    }
+                    tree.frontier_breadcrumbs
+                        .push(format!("{} -> {} [NativeCAbi]", breadcrumb, path.file_name().and_then(|s| s.to_str()).unwrap_or("native")));
+                }
+                omni_preamble::LocatedModule::VmNativeExtension { ecosystem: ve, path, .. } => {
+                    if !tree.vm_extensions.contains(&path) {
+                        tree.vm_extensions.push(path.clone());
+                    }
+                    tree.frontier_breadcrumbs
+                        .push(format!("{} -> {} [{} VmNativeExtension]", breadcrumb, path.file_name().and_then(|s| s.to_str()).unwrap_or("ext"), ve));
+                }
+                omni_preamble::LocatedModule::SourceFiles { ecosystem: se, module: sm_name, origin, mut files, .. } => {
+                    // Prioritize exact submodule leaf matches (e.g. `parse.py` for `urllib.parse`) and deprioritize `contrib`/`parallel`
+                    let target_leaf = mod_n.rsplit(&['.', '/'][..]).next().unwrap_or(&mod_n).to_ascii_lowercase();
+                    files.sort_by_key(|p| {
+                        let s = p.to_string_lossy().to_ascii_lowercase();
+                        let stem = p.file_stem().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
+                        let is_exact = stem == target_leaf;
+                        let is_deprio = s.contains("parallel") || s.contains("contrib") || s.contains("test");
+                        (!is_exact, is_deprio)
+                    });
+                    let pkg_dir = origin.parent().unwrap_or(&cur_base).to_path_buf();
+                    let has_exact_leaf = mod_n.contains('.')
+                        && files.first().and_then(|p| p.file_stem()).and_then(|s| s.to_str())
+                            .map(|s| s.eq_ignore_ascii_case(&target_leaf))
+                            .unwrap_or(false);
+                    let pkg_cap = if has_exact_leaf { 1 } else { MAX_SUBMOD_FILES_PER_PKG };
+                    let mut mod_parsed = 0usize;
+                    for vf in files {
+                        let rel_s = vf
+                            .strip_prefix(&pkg_dir)
+                            .unwrap_or(&vf)
+                            .to_string_lossy()
+                            .to_ascii_lowercase();
+                        if (rel_s.contains("/http2/")
+                            || rel_s.starts_with("http2/")
+                            || rel_s.contains("/contrib/")
+                            || rel_s.starts_with("contrib/")
+                            || rel_s.contains("/tests/")
+                            || rel_s.starts_with("tests/"))
+                            && !mod_n.to_ascii_lowercase().contains("http2")
+                            && !mod_n.to_ascii_lowercase().contains("contrib")
+                        {
+                            continue;
+                        }
+                        if parsed_count >= MAX_PARSED_FILES
+                            || (depth > 0 && mod_parsed >= pkg_cap)
+                        {
+                            break;
+                        }
+                        if !seen_files.insert(vf.clone()) {
+                            continue;
+                        }
+                        tree.visited_files.push(vf.clone());
+                        if let Some(sub_mod) = self.parse_cached(&vf, &sm_name) {
+                            parsed_count += 1;
+                            mod_parsed += 1;
+                            if depth < MAX_CROSS_PKG_DEPTH {
+                                for imp in &sub_mod.imports {
+                                    if let omni_preamble::ImportDirective::Ecosystem { ecosystem: ie, module: im, .. } = imp {
+                                        let next_eco = if ie == "polyglot" || ie == "unknown" { se.clone() } else { ie.clone() };
+                                        let next_mod = im.trim_start_matches('.').to_string();
+                                        if !next_mod.is_empty() && next_mod != sm_name {
+                                            let next_bc = format!("{} -> {}", breadcrumb, next_mod);
+                                            let item = (next_eco, next_mod.clone(), pkg_dir.clone(), depth + 1, next_bc);
+                                            // Prioritize targeted dotted-submodule imports (1 file each, e.g. `urllib.parse`,
+                                            // `urllib3.util.url`) ahead of broad whole-package crawls so they aren't starved.
+                                            if next_mod.contains('.') && depth <= 1 {
+                                                queue.push_front(item);
+                                            } else {
+                                                queue.push_back(item);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            parsed_mods.push((sm_name.clone(), sub_mod));
+                        }
+                    }
+                }
+                omni_preamble::LocatedModule::Unresolved => {}
+            }
+        }
+
+        // Record all discovered public exports before reachability pruning (used by REPL tab completion).
+        let mut seen_exp: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (_, sm) in &parsed_mods {
+            for f in &sm.functions {
+                if !f.name.starts_with('_') && f.name != "main" && seen_exp.insert(f.name.clone()) {
+                    tree.discovered_exports.push((f.name.clone(), false));
+                }
+            }
+            for cls in &sm.structs_and_classes {
+                if !cls.name.starts_with('_') && seen_exp.insert(cls.name.clone()) {
+                    tree.discovered_exports.push((cls.name.clone(), true));
+                }
+            }
+        }
+
+        // Build clean AST-only reachability set with conservative method-granular pruning
+        let mut reach_set: std::collections::HashSet<String> = seed_symbols.clone();
+        let eff_alias = alias.unwrap_or(module_name);
+        for s in seed_symbols {
+            reach_set.insert(format!("{}_{}", eff_alias, s));
+        }
+
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (_, sm) in &parsed_mods {
+                // Referenced module-level assignments (`_default_encoder = JSONEncoder(...)`)
+                for stmt in &sm.top_level_statements {
+                    let target_name = match stmt {
+                        Statement::Assign { target, .. } => Some(target.as_str()),
+                        Statement::MapInit { target, .. } => Some(target.as_str()),
+                        Statement::ListInit { target, .. } => Some(target.as_str()),
+                        _ => None,
+                    };
+                    if let Some(t) = target_name {
+                        if reach_set.contains(t) {
+                            let before = reach_set.len();
+                            harvest_called_symbols(std::slice::from_ref(stmt), &mut reach_set);
+                            if reach_set.len() > before {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                // Reachable functions
+                for f in &sm.functions {
+                    if reach_set.contains(&f.name) {
+                        let before = reach_set.len();
+                        harvest_called_symbols(&f.body, &mut reach_set);
+                        if reach_set.len() > before {
+                            changed = true;
+                        }
+                    }
+                }
+                // Reachable classes: conservative method-granular reachability (only lifecycle + referenced method names)
+                for cls in &sm.structs_and_classes {
+                    if reach_set.contains(&cls.name) {
+                        for base in &cls.base_classes {
+                            if reach_set.insert(base.clone()) {
+                                changed = true;
+                            }
+                        }
+                        for m in &cls.methods {
+                            if Self::is_dunder_or_lifecycle(&m.name) || reach_set.contains(&m.name) {
+                                let before = reach_set.len();
+                                harvest_called_symbols(&m.body, &mut reach_set);
+                                if reach_set.len() > before {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Materialize referenced module globals in reverse BFS order (leaf dependencies first,
+        // e.g. `re.DOTALL` before `urllib3._URI_RE = re.compile(..., re.DOTALL)`), preserving
+        // statement order within each module.
+        let mut seen_globals: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (_, sm) in parsed_mods.iter().rev() {
+            for stmt in &sm.top_level_statements {
+                let target_name = match stmt {
+                    Statement::Assign { target, .. } => Some(target.clone()),
+                    Statement::MapInit { target, .. } => Some(target.clone()),
+                    Statement::ListInit { target, .. } => Some(target.clone()),
+                    _ => None,
+                };
+                if let Some(t) = target_name {
+                    let is_dunder = t.starts_with("__") && t.ends_with("__");
+                    if !is_dunder && reach_set.contains(&t) && seen_globals.insert(t) {
+                        tree.module_globals.push(stmt.clone());
+                    }
+                }
+            }
+        }
+        // Materialize pruned functions, method-pruned classes, and enums
+        for (_, sm) in parsed_mods {
+            for f in sm.functions {
+                if reach_set.contains(&f.name) && !tree.functions.iter().any(|e| e.name == f.name) {
+                    tree.functions.push(f);
+                }
+            }
+            for mut cls in sm.structs_and_classes {
+                if reach_set.contains(&cls.name) {
+                    // Prune unreached cold methods while keeping lifecycle/dunder + referenced methods
+                    cls.methods
+                        .retain(|m| Self::is_dunder_or_lifecycle(&m.name) || reach_set.contains(&m.name));
+                    if let Some(existing) = tree.structs_and_classes.iter_mut().find(|e| e.name == cls.name) {
+                        // Never let an empty exception/marker subclass (e.g. `class Timeout(RequestException): pass`)
+                        // shadow a real class implementation with methods (`urllib3.util.timeout.Timeout`).
+                        if existing.methods.is_empty() && !cls.methods.is_empty() {
+                            *existing = cls;
+                        }
+                    } else {
+                        tree.structs_and_classes.push(cls);
+                    }
+                }
+            }
+            for e in sm.enums {
+                if reach_set.contains(&e.name) && !tree.enums.iter().any(|x| x.name == e.name) {
+                    tree.enums.push(e);
+                }
+            }
+        }
+
+        tree
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5956,8 +7057,8 @@ def main():
             Statement::MapInit {
                 target: "scores".to_string(),
                 entries: vec![
-                    ("alice".to_string(), "100".to_string()),
-                    ("bob".to_string(), "200".to_string()),
+                    ("\x01str:alice".to_string(), "100".to_string()),
+                    ("\x01str:bob".to_string(), "200".to_string()),
                 ],
                 is_scoped_decl: false,
             }
@@ -6024,8 +7125,8 @@ def main():
             Statement::MapInit {
                 target: "m".to_string(),
                 entries: vec![
-                    ("greeting".to_string(), "\"hello, world\"".to_string()),
-                    ("count".to_string(), "42".to_string()),
+                    ("\x01str:greeting".to_string(), "\"hello, world\"".to_string()),
+                    ("\x01str:count".to_string(), "42".to_string()),
                 ],
                 is_scoped_decl: false,
             }

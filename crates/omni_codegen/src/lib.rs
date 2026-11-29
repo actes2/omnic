@@ -156,7 +156,9 @@ pub fn is_string_type_hint(type_hint: &str) -> bool {
     let tl = type_hint.trim().to_lowercase();
     tl == "str"
         || tl == "&str"
+        || tl == "bytes"
         || tl.contains("(str)")
+        || tl.contains("(bytes)")
         || STRING_HINT_SUBSTRINGS.iter().any(|tok| tl.contains(tok))
 }
 
@@ -403,6 +405,7 @@ pub struct ScopeTree {
     pub class_field_order: HashMap<String, Vec<(String, Option<String>, Option<String>)>>,
     pub class_decorators: HashMap<String, Vec<String>>,
     pub class_type_ids: HashMap<String, u64>,
+    pub class_bases: HashMap<String, Vec<String>>,
     pub c_module_aliases: HashSet<String>,
     pub valid_extmod_prefixes: HashSet<String>,
     pub has_open_ns_import: bool,
@@ -414,6 +417,8 @@ pub struct ScopeTree {
     pub enum_variants: HashMap<String, (String, usize)>,
     pub known_functions: HashSet<String>,
     pub extern_fns: HashMap<String, (Vec<IrType>, Option<IrType>)>,
+    /// Module-level global bindings (`var_name -> "@__omni_glob_<var_name>"`) readable across functions/methods.
+    pub module_globals: HashMap<String, String>,
     pub fn_param_defs: HashMap<String, Vec<omni_parser::ParamDef>>,
     pub method_param_defs: HashMap<(String, String), Vec<omni_parser::ParamDef>>,
     pub method_defining_class: HashMap<(String, String), String>,
@@ -428,6 +433,7 @@ pub struct ScopeTree {
     pub loop_cleanup_marks: Vec<usize>,
     pub closure_env_writebacks: Vec<(usize, String, String)>,
     pub active_try_depth: usize,
+    pub generator_out_ptr: Option<String>,
 }
 
 impl ScopeTree {
@@ -439,6 +445,7 @@ impl ScopeTree {
             class_field_order: HashMap::new(),
             class_decorators: HashMap::new(),
             class_type_ids: HashMap::new(),
+            class_bases: HashMap::new(),
             c_module_aliases: HashSet::new(),
             valid_extmod_prefixes: HashSet::new(),
             has_open_ns_import: false,
@@ -448,6 +455,7 @@ impl ScopeTree {
             enum_variants: HashMap::new(),
             known_functions: HashSet::new(),
             extern_fns: HashMap::new(),
+            module_globals: HashMap::new(),
             fn_param_defs: HashMap::new(),
             method_param_defs: HashMap::new(),
             method_defining_class: HashMap::new(),
@@ -462,6 +470,7 @@ impl ScopeTree {
             loop_cleanup_marks: Vec::new(),
             closure_env_writebacks: Vec::new(),
             active_try_depth: 0,
+            generator_out_ptr: None,
         }
     }
 
@@ -659,6 +668,12 @@ impl ScopeTree {
         None
     }
 
+    pub fn is_in_outer_scope(&self, name: &str) -> bool {
+        self.scopes.len() > 1
+            && !self.scopes.last().map(|s| s.contains_key(name)).unwrap_or(false)
+            && self.resolve(name).is_some()
+    }
+
     pub fn active_bindings(&self) -> Vec<SymbolBinding> {
         let mut map = HashMap::new();
         for scope in &self.scopes {
@@ -839,8 +854,10 @@ pub struct CodeGenerator<'a> {
     verified_annotated_classes: RefCell<HashSet<String>>,
     pending_semantic_errors: RefCell<Vec<String>>,
     lifted_closures_ir: RefCell<String>,
+    user_lifted_closures_ir: RefCell<String>,
     vdispatch_emitted: RefCell<HashMap<String, String>>,
     closure_counter: std::cell::Cell<usize>,
+    open_inference: bool,
 }
 
 impl<'a> CodeGenerator<'a> {
@@ -860,9 +877,16 @@ impl<'a> CodeGenerator<'a> {
             verified_annotated_classes: RefCell::new(HashSet::new()),
             pending_semantic_errors: RefCell::new(Vec::new()),
             lifted_closures_ir: RefCell::new(String::new()),
+            user_lifted_closures_ir: RefCell::new(String::new()),
             vdispatch_emitted: RefCell::new(HashMap::new()),
             closure_counter: std::cell::Cell::new(0),
+            open_inference: false,
         }
+    }
+
+    pub fn with_open_inference(mut self, enabled: bool) -> Self {
+        self.open_inference = enabled;
+        self
     }
 
     fn is_user_fn(&self, fn_name: &str) -> bool {
@@ -1024,6 +1048,13 @@ impl<'a> CodeGenerator<'a> {
         }
         if let Ok(ast) = OmniParser::parse_expr(t) {
             match ast.node {
+                ExprAst::Call { callee, .. } => {
+                    if let ExprAst::Member { field, .. } = &callee.node {
+                        if matches!(field.as_str(), "split" | "chars" | "toCharArray" | "keys") {
+                            return (false, Some("i8* (string)".to_string()));
+                        }
+                    }
+                }
                 ExprAst::Index { target, .. } => {
                     let (_, parent_elem) = Self::resolve_collection_target_info(target.slice(t), scope_tree);
                     if let Some(pe) = parent_elem {
@@ -1043,7 +1074,15 @@ impl<'a> CodeGenerator<'a> {
                 }
                 ExprAst::Member { target, field } => {
                     let rec = target.slice(t);
-                    if let Some(b) = scope_tree.resolve(rec) {
+                    let resolved_rec: Option<SymbolBinding> = scope_tree.resolve(rec).cloned().or_else(|| {
+                    scope_tree.module_globals.get(rec).map(|glob_sym| SymbolBinding {
+                        name: rec.to_string(),
+                        llvm_ptr: glob_sym.clone(),
+                        type_hint: "i64".to_string(),
+                        is_scoped: false,
+                    })
+                });
+                if let Some(b) = resolved_rec {
                         if b.type_hint.starts_with("%struct.") {
                             let cls = b.type_hint.trim_start_matches("%struct.").trim_end_matches('*');
                             if let Some(ft) = scope_tree.class_field_types.get(cls).and_then(|m| m.get(&field)) {
@@ -1145,16 +1184,23 @@ impl<'a> CodeGenerator<'a> {
             let alloc_slots = target_slots.max(raw_args.len());
             let mut slot_exprs: Vec<Option<String>> = vec![None; alloc_slots];
             let mut extra_varargs: Vec<String> = Vec::new();
+            let mut forwarded_varargs: Vec<String> = Vec::new();
             let mut extra_kwargs: Vec<(String, String)> = Vec::new();
             let mut forwarded_kwargs: Vec<String> = Vec::new();
             let mut next_pos = 0usize;
 
             for a in raw_args {
                 let trimmed_a = a.trim();
-                // Forwarded `**map_expr` into `**kwargs`
+                // Always capture `**map_expr` for both `**kwargs` forwarding and named-parameter unpacking
+                // (never let `**kwargs` leak into a positional parameter slot when the callee has no `**kwargs`).
                 if let Some(fw) = trimmed_a.strip_prefix("**") {
-                    if kwargs_idx.is_some() {
-                        forwarded_kwargs.push(fw.trim().to_string());
+                    forwarded_kwargs.push(fw.trim().to_string());
+                    continue;
+                }
+                // Capture `*slice_expr` for `*args` forwarding
+                if let Some(sv) = trimmed_a.strip_prefix('*') {
+                    if !sv.starts_with('*') && varargs_idx.is_some() {
+                        forwarded_varargs.push(sv.trim().to_string());
                         continue;
                     }
                 }
@@ -1221,13 +1267,68 @@ impl<'a> CodeGenerator<'a> {
                     }
                 }).unwrap_or(false)
             };
+            // Pre-evaluate any forwarded `**map_expr` once so both `**kwargs` forwarding and
+            // named-parameter unpacking can query them without double-evaluation.
+            let mut fw_ptrs: Vec<String> = Vec::new();
+            for fw_e in &forwarded_kwargs {
+                let fw_ptr = if let Some(fb) = scope_tree.resolve(fw_e.trim()).cloned() {
+                    if fb.type_hint.contains("omni_map") {
+                        let mld = format!("%kw_fw_ld_{}", *temp_counter);
+                        *temp_counter += 1;
+                        ir.push_str(&format!("  {} = load i8*, i8** {}\n", mld, fb.llvm_ptr));
+                        mld
+                    } else {
+                        let fw_tv = self.eval_typed(fw_e, ir, scope_tree, string_constants, temp_counter);
+                        self.coerce_to_ptr(fw_tv, ir, temp_counter)
+                    }
+                } else {
+                    let fw_tv = self.eval_typed(fw_e, ir, scope_tree, string_constants, temp_counter);
+                    self.coerce_to_ptr(fw_tv, ir, temp_counter)
+                };
+                fw_ptrs.push(fw_ptr);
+            }
+
             let mut out = Vec::with_capacity(target_slots);
             for idx in 0..target_slots {
                 if Some(idx) == varargs_idx {
-                    let cap = extra_varargs.len().max(4);
+                    let cap = (extra_varargs.len() + 4).max(4);
                     let sl = format!("%va_slice_{}", *temp_counter);
                     *temp_counter += 1;
                     ir.push_str(&format!("  {} = call i8* @__omni_slice_create(i64 {})\n", sl, cap));
+                    for fw_v in &forwarded_varargs {
+                        let fw_tv = self.eval_typed(fw_v, ir, scope_tree, string_constants, temp_counter);
+                        let fw_ptr = self.coerce_to_ptr(fw_tv, ir, temp_counter);
+                        let id = *temp_counter;
+                        *temp_counter += 1;
+                        let kind = format!("%va_fk_{}", id);
+                        let is_sl = format!("%va_fsl_{}", id);
+                        let idx_p = format!("%va_fi_p_{}", id);
+                        let flen = format!("%va_flen_{}", id);
+                        let fi = format!("%va_fi_{}", id);
+                        let fcmp = format!("%va_fcmp_{}", id);
+                        let fel = format!("%va_fel_{}", id);
+                        let fnext = format!("%va_fnxt_{}", id);
+                        let lbl_hdr = format!("va_fw_hdr_{}", id);
+                        let lbl_body = format!("va_fw_body_{}", id);
+                        let lbl_done = format!("va_fw_done_{}", id);
+                        ir.push_str(&format!("  {} = call i64 @__omni_ptr_kind(i8* {})\n", kind, fw_ptr));
+                        ir.push_str(&format!("  {} = icmp eq i64 {}, 1\n", is_sl, kind));
+                        ir.push_str(&format!("  {} = alloca i64\n", idx_p));
+                        ir.push_str(&format!("  store i64 0, i64* {}\n", idx_p));
+                        ir.push_str(&format!("  br i1 {}, label %{}, label %{}\n", is_sl, lbl_hdr, lbl_done));
+                        ir.push_str(&format!("{}:\n", lbl_hdr));
+                        ir.push_str(&format!("  {} = call i64 @__omni_slice_len(i8* {})\n", flen, fw_ptr));
+                        ir.push_str(&format!("  {} = load i64, i64* {}\n", fi, idx_p));
+                        ir.push_str(&format!("  {} = icmp slt i64 {}, {}\n", fcmp, fi, flen));
+                        ir.push_str(&format!("  br i1 {}, label %{}, label %{}\n", fcmp, lbl_body, lbl_done));
+                        ir.push_str(&format!("{}:\n", lbl_body));
+                        ir.push_str(&format!("  {} = call i64 @__omni_slice_get(i8* {}, i64 {})\n", fel, fw_ptr, fi));
+                        ir.push_str(&format!("  call void @__omni_slice_append(i8* {}, i64 {})\n", sl, fel));
+                        ir.push_str(&format!("  {} = add i64 {}, 1\n", fnext, fi));
+                        ir.push_str(&format!("  store i64 {}, i64* {}\n", fnext, idx_p));
+                        ir.push_str(&format!("  br label %{}\n", lbl_hdr));
+                        ir.push_str(&format!("{}:\n", lbl_done));
+                    }
                     for va_e in &extra_varargs {
                         let tv = self.eval_typed(va_e, ir, scope_tree, string_constants, temp_counter);
                         let vbits = self.coerce_to_raw_i64_bits(tv, ir, temp_counter);
@@ -1242,21 +1343,7 @@ impl<'a> CodeGenerator<'a> {
                     let mp = format!("%kw_map_{}", *temp_counter);
                     *temp_counter += 1;
                     ir.push_str(&format!("  {} = call i8* @__omni_map_create(i64 {})\n", mp, cap));
-                    for fw_e in &forwarded_kwargs {
-                        let fw_ptr = if let Some(fb) = scope_tree.resolve(fw_e.trim()).cloned() {
-                            if fb.type_hint.contains("omni_map") {
-                                let mld = format!("%kw_fw_ld_{}", *temp_counter);
-                                *temp_counter += 1;
-                                ir.push_str(&format!("  {} = load i8*, i8** {}\n", mld, fb.llvm_ptr));
-                                mld
-                            } else {
-                                let fw_tv = self.eval_typed(fw_e, ir, scope_tree, string_constants, temp_counter);
-                                self.coerce_to_ptr(fw_tv, ir, temp_counter)
-                            }
-                        } else {
-                            let fw_tv = self.eval_typed(fw_e, ir, scope_tree, string_constants, temp_counter);
-                            self.coerce_to_ptr(fw_tv, ir, temp_counter)
-                        };
+                    for fw_ptr in &fw_ptrs {
                         ir.push_str(&format!("  call void @__omni_map_update(i8* {}, i8* {})\n", mp, fw_ptr));
                     }
                     for (k, v) in &extra_kwargs {
@@ -1299,30 +1386,56 @@ impl<'a> CodeGenerator<'a> {
                         }
                         out.push(self.coerce_to_raw_i64_bits(tv, ir, temp_counter));
                     }
-                } else if let Some(def_s) = pdefs.get(idx).and_then(|p| p.default_val.as_ref()) {
-                    let p_expects_ptr = pdefs.get(idx).and_then(|p| p.type_hint.as_deref()).map(|th| {
-                        let c = th.trim().trim_start_matches('*').trim_start_matches('&').trim_end_matches('*').trim();
-                        scope_tree.class_fields.contains_key(c)
-                            || is_string_type_hint(c)
-                            || c == "str"
-                            || c.contains("slice")
-                            || c.contains("list")
-                            || c.contains("map")
-                            || c.contains("dict")
-                            || c.contains("chan")
-                    }).unwrap_or(false);
-                    if is_null_literal(def_s.trim()) && !p_expects_ptr && !param_expects_f64(idx) {
-                        out.push(OMNI_NULL_SENTINEL.to_string());
-                    } else {
-                        let mut tv = self.eval_typed(def_s.trim(), ir, scope_tree, string_constants, temp_counter);
-                        if param_expects_f64(idx) && tv.ty != IrType::F64 {
-                            let fv = self.coerce_to_f64(tv, ir, temp_counter);
-                            tv = TypedValue { reg: fv, ty: IrType::F64 };
-                        }
-                        out.push(self.coerce_to_raw_i64_bits(tv, ir, temp_counter));
-                    }
                 } else {
-                    out.push(OMNI_UNSET_SENTINEL.to_string());
+                    let mut val_reg = if let Some(def_s) = pdefs.get(idx).and_then(|p| p.default_val.as_ref()) {
+                        let p_expects_ptr = pdefs.get(idx).and_then(|p| p.type_hint.as_deref()).map(|th| {
+                            let c = th.trim().trim_start_matches('*').trim_start_matches('&').trim_end_matches('*').trim();
+                            scope_tree.class_fields.contains_key(c)
+                                || is_string_type_hint(c)
+                                || c == "str"
+                                || c.contains("slice")
+                                || c.contains("list")
+                                || c.contains("map")
+                                || c.contains("dict")
+                                || c.contains("chan")
+                        }).unwrap_or(false);
+                        if is_null_literal(def_s.trim()) && !p_expects_ptr && !param_expects_f64(idx) {
+                            OMNI_NULL_SENTINEL.to_string()
+                        } else {
+                            let mut tv = self.eval_typed(def_s.trim(), ir, scope_tree, string_constants, temp_counter);
+                            if param_expects_f64(idx) && tv.ty != IrType::F64 {
+                                let fv = self.coerce_to_f64(tv, ir, temp_counter);
+                                tv = TypedValue { reg: fv, ty: IrType::F64 };
+                            }
+                            self.coerce_to_raw_i64_bits(tv, ir, temp_counter)
+                        }
+                    } else {
+                        OMNI_UNSET_SENTINEL.to_string()
+                    };
+                    // Unpack forwarded `**kwargs` map into unset named parameters at runtime!
+                    if !fw_ptrs.is_empty() {
+                        if let Some(pname) = pdefs.get(idx).map(|p| p.name.as_str()) {
+                            if let Some((cn, clen)) = Self::find_string_constant(string_constants, pname) {
+                                for fw_ptr in &fw_ptrs {
+                                    let u_id = *temp_counter;
+                                    *temp_counter += 1;
+                                    let kp = format!("%kwu_k_{}", u_id);
+                                    let has = format!("%kwu_has_{}", u_id);
+                                    let gv = format!("%kwu_v_{}", u_id);
+                                    let sel = format!("%kwu_sel_{}", u_id);
+                                    ir.push_str(&format!(
+                                        "  {} = getelementptr inbounds [{} x i8], [{} x i8]* {}, i64 0, i64 0\n  {} = call i1 @__omni_map_contains(i8* {}, i8* {})\n  {} = call i64 @__omni_map_get(i8* {}, i8* {})\n  {} = select i1 {}, i64 {}, i64 {}\n",
+                                        kp, clen, clen, cn,
+                                        has, fw_ptr, kp,
+                                        gv, fw_ptr, kp,
+                                        sel, has, gv, val_reg
+                                    ));
+                                    val_reg = sel;
+                                }
+                            }
+                        }
+                    }
+                    out.push(val_reg);
                 }
             }
             out
@@ -1460,6 +1573,7 @@ impl<'a> CodeGenerator<'a> {
                         if static_receiver_cls.is_none()
                             || impl_ret == base_ret
                             || (is_numeric_ir(&impl_ret) && is_numeric_ir(&base_ret))
+                            || (!matches!(impl_ret, Some(IrType::F64)) && !matches!(base_ret, Some(IrType::F64)))
                         {
                             if matches!(impl_ret, Some(IrType::F64)) {
                                 any_f64_arm = true;
@@ -1480,7 +1594,8 @@ impl<'a> CodeGenerator<'a> {
 
         let target_sym = if distinct_defs.len() >= 2 {
             let f64_tag = if matches!(eff_ret, Some(IrType::F64)) { "_f64" } else { "" };
-            let vd_sym = format!("__omni_vdispatch_{}_{}_{}{}", def_cls, method, m_arity, f64_tag);
+            let dyn_tag = if static_receiver_cls.is_none() { "_dyn" } else { "" };
+            let vd_sym = format!("__omni_vdispatch_{}_{}_{}{}{}", def_cls, method, m_arity, f64_tag, dyn_tag);
             if !self.vdispatch_emitted.borrow().contains_key(&vd_sym) {
                 let param_sig = (0..m_arity)
                     .map(|i| format!("i64 %a{}", i))
@@ -1511,7 +1626,9 @@ impl<'a> CodeGenerator<'a> {
                         ));
                     }
                 }
-                if matches!(eff_ret, Some(IrType::F64)) && !matches!(base_ret, Some(IrType::F64)) {
+                if static_receiver_cls.is_none() {
+                    vd_ir.push_str("vd_default:\n  ret i64 0\n}\n\n");
+                } else if matches!(eff_ret, Some(IrType::F64)) && !matches!(base_ret, Some(IrType::F64)) {
                     vd_ir.push_str(&format!(
                         "vd_default:\n  %r_def = call i64 @__omni_method_{0}_{1}(i8* %self_raw, {2})\n  %rf_def = sitofp i64 %r_def to double\n  %rb_def = bitcast double %rf_def to i64\n  ret i64 %rb_def\n}}\n\n",
                         def_cls, method, fwd_args
@@ -1589,7 +1706,8 @@ impl<'a> CodeGenerator<'a> {
                 Statement::TupleUnpack { expr, .. }
                 | Statement::Print { expr }
                 | Statement::ListAppend { expr, .. }
-                | Statement::ChanSend { expr, .. } => {
+                | Statement::ChanSend { expr, .. }
+                | Statement::GoSpawn { call_expr: expr, .. } => {
                     Self::extract_ident_tokens(expr, out);
                 }
                 Statement::Return { expr: Some(e) } => {
@@ -1656,6 +1774,52 @@ impl<'a> CodeGenerator<'a> {
         }
     }
 
+    fn body_has_yield(stmts: &[Statement]) -> bool {
+        for stmt in stmts {
+            match stmt {
+                Statement::Concrete { code, .. } => {
+                    let t = code.trim();
+                    if t == "yield" || t.starts_with("yield ") {
+                        return true;
+                    }
+                }
+                Statement::If { then_branch, else_branch, .. } => {
+                    if Self::body_has_yield(then_branch) {
+                        return true;
+                    }
+                    if let Some(eb) = else_branch {
+                        if Self::body_has_yield(eb) {
+                            return true;
+                        }
+                    }
+                }
+                Statement::WhileLoop { body, .. }
+                | Statement::ForLoop { body, .. } => {
+                    if Self::body_has_yield(body) {
+                        return true;
+                    }
+                }
+                Statement::TryCatch { try_block, catch_clauses, finally_block } => {
+                    if Self::body_has_yield(try_block) {
+                        return true;
+                    }
+                    for cc in catch_clauses {
+                        if Self::body_has_yield(&cc.body) {
+                            return true;
+                        }
+                    }
+                    if let Some(fb) = finally_block {
+                        if Self::body_has_yield(fb) {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// Lambda-lifts a local function or inline closure expression into `@__omni_closure_body_<id>`
     /// and emits a heap-allocated `OmniClosure` (`{ magic, rc, flags, fn_ptr, env_ptr }`) at the
     /// current program point so lexical captures survive outer-frame return without a tracing GC.
@@ -1669,7 +1833,7 @@ impl<'a> CodeGenerator<'a> {
     ) -> String {
         let cid = self.closure_counter.get();
         self.closure_counter.set(cid + 1);
-        let clos_sym = format!("__omni_closure_body_{}", cid);
+        let mut clos_sym = format!("__omni_closure_body_{}", cid);
 
         let mut ref_idents = HashSet::new();
         Self::collect_referenced_idents(&func.body, &mut ref_idents);
@@ -1710,12 +1874,14 @@ impl<'a> CodeGenerator<'a> {
         inner_scope.class_decorators = outer_scope.class_decorators.clone();
         inner_scope.class_properties = outer_scope.class_properties.clone();
         inner_scope.class_type_ids = outer_scope.class_type_ids.clone();
+        inner_scope.class_bases = outer_scope.class_bases.clone();
         inner_scope.c_module_aliases = outer_scope.c_module_aliases.clone();
         inner_scope.valid_extmod_prefixes = outer_scope.valid_extmod_prefixes.clone();
         inner_scope.has_open_ns_import = outer_scope.has_open_ns_import;
         inner_scope.enum_variants = outer_scope.enum_variants.clone();
         inner_scope.known_functions = outer_scope.known_functions.clone();
         inner_scope.extern_fns = outer_scope.extern_fns.clone();
+        inner_scope.module_globals = outer_scope.module_globals.clone();
         inner_scope.fn_param_defs = outer_scope.fn_param_defs.clone();
         inner_scope.method_param_defs = outer_scope.method_param_defs.clone();
         inner_scope.method_defining_class = outer_scope.method_defining_class.clone();
@@ -1902,6 +2068,11 @@ impl<'a> CodeGenerator<'a> {
             escalation_depth: 0,
         });
 
+        if Self::body_has_yield(&func.body) {
+            clos_ir.push_str("  %__omni_gen_out = call i8* @__omni_slice_create(i64 8)\n");
+            inner_scope.generator_out_ptr = Some("%__omni_gen_out".to_string());
+        }
+
         let lower_res = self.lower_statements(
             &func.body,
             &mut clos_ir,
@@ -1937,12 +2108,48 @@ impl<'a> CodeGenerator<'a> {
                 if !custom_ret {
                     Self::emit_closure_writebacks(&mut clos_ir, &inner_scope.closure_env_writebacks, &mut inner_temp);
                     Self::emit_cleanups(&mut clos_ir, &inner_frees, &mut inner_temp, "Closure Exit");
-                    clos_ir.push_str("  ret i64 0\n");
+                    if let Some(ref gen_p) = inner_scope.generator_out_ptr {
+                        clos_ir.push_str(&format!(
+                            "  call void @__omni_c_return_ptr(i8* {})\n  %gen_ret_exit = ptrtoint i8* {} to i64\n  ret i64 %gen_ret_exit\n",
+                            gen_p, gen_p
+                        ));
+                    } else {
+                        clos_ir.push_str("  ret i64 0\n");
+                    }
                 }
                 clos_ir.push_str("}\n\n");
                 let hoisted = Self::hoist_allocas(&clos_ir);
                 self.lifted_closures_ir.borrow_mut().push_str(&hoisted);
                 self.lifted_closures_ir.borrow_mut().push('\n');
+                let from_user_fn = self
+                    .active_ai_ctx
+                    .borrow()
+                    .as_ref()
+                    .map(|c| self.is_user_fn(&c.enclosing_fn))
+                    .unwrap_or(true);
+                if from_user_fn {
+                    self.user_lifted_closures_ir.borrow_mut().push_str(&hoisted);
+                    self.user_lifted_closures_ir.borrow_mut().push('\n');
+                }
+                if inner_scope.generator_out_ptr.is_some() && func.params.is_empty() {
+                    let wrap_sym = format!("__omni_closure_genwrap_{}", cid);
+                    let wrap_ir = if captures.is_empty() {
+                        format!(
+                            "define i64 @{}({}) {{\nentry:\n  %fp = bitcast i64 ({})* @{} to i8*\n  %cl = call i8* @__omni_closure_create(i8* %fp, i8* null)\n  call void @__omni_c_return_ptr(i8* %cl)\n  %ci = ptrtoint i8* %cl to i64\n  ret i64 %ci\n}}\n\n",
+                            wrap_sym, param_sig, param_types_sig, clos_sym
+                        )
+                    } else {
+                        format!(
+                            "define i64 @{}(i64 %env_raw, {}) {{\nentry:\n  %ep = inttoptr i64 %env_raw to i8*\n  %fp = bitcast i64 (i64, {})* @{} to i8*\n  %cl = call i8* @__omni_closure_create(i8* %fp, i8* %ep)\n  call void @__omni_c_return_ptr(i8* %cl)\n  %ci = ptrtoint i8* %cl to i64\n  ret i64 %ci\n}}\n\n",
+                            wrap_sym, param_sig, param_types_sig, clos_sym
+                        )
+                    };
+                    self.lifted_closures_ir.borrow_mut().push_str(&wrap_ir);
+                    if from_user_fn {
+                        self.user_lifted_closures_ir.borrow_mut().push_str(&wrap_ir);
+                    }
+                    clos_sym = wrap_sym;
+                }
             }
             Err(e) => {
                 self.pending_semantic_errors.borrow_mut().push(e.to_string());
@@ -2199,12 +2406,36 @@ impl<'a> CodeGenerator<'a> {
             }
             if let Some((k, vexpr)) = parsed_kw {
                 let tv = self.eval_typed(&vexpr, ir, scope_tree, string_constants, temp_counter);
-                let bits = self.coerce_to_raw_i64_bits(tv, ir, temp_counter);
+                let bits = if tv.ty == IrType::Ptr {
+                    let is_n = format!("%finit_null_{}", *temp_counter);
+                    let p64 = format!("%finit_p64_{}", *temp_counter);
+                    let sel = format!("%finit_sel_{}", *temp_counter);
+                    *temp_counter += 1;
+                    ir.push_str(&format!(
+                        "  {} = icmp eq i8* {}, null\n  {} = ptrtoint i8* {} to i64\n  {} = select i1 {}, i64 -581005069656919553, i64 {}\n",
+                        is_n, tv.reg, p64, tv.reg, sel, is_n, p64
+                    ));
+                    sel
+                } else {
+                    self.coerce_to_raw_i64_bits(tv, ir, temp_counter)
+                };
                 kw_vals.push((k, bits));
             } else {
                 let clean = Self::strip_kwarg_prefix(trimmed_a);
                 let tv = self.eval_typed(clean, ir, scope_tree, string_constants, temp_counter);
-                let bits = self.coerce_to_raw_i64_bits(tv, ir, temp_counter);
+                let bits = if tv.ty == IrType::Ptr {
+                    let is_n = format!("%finit_null_{}", *temp_counter);
+                    let p64 = format!("%finit_p64_{}", *temp_counter);
+                    let sel = format!("%finit_sel_{}", *temp_counter);
+                    *temp_counter += 1;
+                    ir.push_str(&format!(
+                        "  {} = icmp eq i8* {}, null\n  {} = ptrtoint i8* {} to i64\n  {} = select i1 {}, i64 -581005069656919553, i64 {}\n",
+                        is_n, tv.reg, p64, tv.reg, sel, is_n, p64
+                    ));
+                    sel
+                } else {
+                    self.coerce_to_raw_i64_bits(tv, ir, temp_counter)
+                };
                 pos_vals.push(bits);
             }
         }
@@ -2549,6 +2780,22 @@ impl<'a> CodeGenerator<'a> {
             lifetime_context: None,
             import_chain: enriched_imports,
         };
+
+        let is_user_fn = self.is_user_fn(&ctx_snapshot.enclosing_fn);
+        let has_short_circuit = envelope
+            .import_chain
+            .iter()
+            .any(|imp| imp.starts_with("__OMNI_SHORT_CIRCUIT_IR__:"));
+        if !is_user_fn && !has_short_circuit {
+            reset_depth();
+            if std::env::var("OMNI_VERBOSE").is_ok() {
+                eprintln!(
+                    "  [Semantic Prune Notice] Skipping LLM synthesis for internal foreign dependency sub-expression '{}' in carved fn '{}'",
+                    rewritten_expr, ctx_snapshot.enclosing_fn
+                );
+            }
+            return None;
+        }
 
         let synth_res = self.engine.lower_intent(&envelope, ctx_snapshot.temp);
         reset_depth();
@@ -2927,17 +3174,45 @@ impl<'a> CodeGenerator<'a> {
             let chars: Vec<char> = text.chars().collect();
             let mut i = 0;
             while i < chars.len() {
-                if chars[i] == '"' || chars[i] == '\'' {
+                if chars[i] == '"' || chars[i] == '\'' || chars[i] == '`' {
                     let q = chars[i];
+                    let is_interp_prefix = q == '`'
+                        || (i > 0 && matches!(chars[i - 1], 'f' | 'F' | '$')
+                            && (i < 2 || !chars[i - 2].is_ascii_alphanumeric()));
                     let start = i + 1;
                     i += 1;
+                    let mut brace_depth = 0usize;
                     while i < chars.len() {
                         if chars[i] == '\\' {
                             i += 2;
                             continue;
                         }
-                        if chars[i] == q {
+                        if is_interp_prefix {
+                            if chars[i] == '{' {
+                                brace_depth += 1;
+                            } else if chars[i] == '}' && brace_depth > 0 {
+                                brace_depth -= 1;
+                            }
+                        }
+                        if chars[i] == q && brace_depth == 0 {
                             let extracted: String = chars[start..i].iter().collect();
+                            if is_interp_prefix {
+                                let full_tok: String = if q == '`' {
+                                    format!("`{}`", extracted)
+                                } else {
+                                    format!("{}{}{}{}", chars[i.saturating_sub(extracted.chars().count() + 2)], q, extracted, q)
+                                };
+                                if let Some(parts) = CodeGenerator::parse_interpolated_string_parts(&full_tok) {
+                                    CodeGenerator::intern_string(string_constants, counter, "");
+                                    for (is_expr, chunk) in parts {
+                                        if is_expr {
+                                            scan_text(&chunk, string_constants, counter);
+                                        } else {
+                                            CodeGenerator::intern_string(string_constants, counter, &chunk);
+                                        }
+                                    }
+                                }
+                            }
                             CodeGenerator::intern_string(string_constants, counter, &extracted);
                             break;
                         }
@@ -2970,6 +3245,8 @@ impl<'a> CodeGenerator<'a> {
                     if start < end && (chars[start].is_ascii_alphabetic() || chars[start] == '_') {
                         let kw: String = chars[start..end].iter().collect();
                         CodeGenerator::intern_string(string_constants, counter, &kw);
+                        let brace_kw = format!("{{{}}}", kw);
+                        CodeGenerator::intern_string(string_constants, counter, &brace_kw);
                     }
                 }
                 i += 1;
@@ -2999,7 +3276,9 @@ impl<'a> CodeGenerator<'a> {
                 }
                 Statement::MapInit { entries, .. } => {
                     for (k, v) in entries {
-                        if !k.starts_with("\x01int:") {
+                        if let Some(sk) = k.strip_prefix("\x01str:") {
+                            Self::intern_string(string_constants, counter, sk);
+                        } else if !k.starts_with("\x01int:") {
                             Self::intern_string(string_constants, counter, k);
                         }
                         scan_text(v, string_constants, counter);
@@ -3020,7 +3299,8 @@ impl<'a> CodeGenerator<'a> {
                 }
                 Statement::TupleUnpack { expr, .. }
                 | Statement::ListAppend { expr, .. }
-                | Statement::ChanSend { expr, .. } => {
+                | Statement::ChanSend { expr, .. }
+                | Statement::GoSpawn { call_expr: expr, .. } => {
                     scan_text(expr, string_constants, counter);
                 }
                 Statement::Return { expr } => {
@@ -3131,6 +3411,10 @@ impl<'a> CodeGenerator<'a> {
             .or_else(|| t.strip_prefix("rb"))
             .or_else(|| t.strip_prefix("BR"))
             .or_else(|| t.strip_prefix("RB"))
+            .or_else(|| t.strip_prefix("bR"))
+            .or_else(|| t.strip_prefix("rB"))
+            .or_else(|| t.strip_prefix("Br"))
+            .or_else(|| t.strip_prefix("Rb"))
         {
             r
         } else if let Some(r) = t
@@ -3149,21 +3433,284 @@ impl<'a> CodeGenerator<'a> {
             && ((rest.starts_with('"') && rest.ends_with('"'))
                 || (rest.starts_with('\'') && rest.ends_with('\'')))
         {
-            Some(&rest[1..rest.len() - 1])
+            let q = rest.as_bytes()[0];
+            let inner = &rest[1..rest.len() - 1];
+            let bytes = inner.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    return None;
+                }
+                i += 1;
+            }
+            Some(inner)
         } else {
             None
         }
     }
 
+    /// Splits Python / C / C++ implicit adjacent string literals (`r"a" r"b"`, `"hello " "world"`)
+    /// into their individual unquoted literal slices. Returns `None` unless >= 2 adjacent literals
+    /// span the entire trimmed expression.
+    fn split_adjacent_str_literals(s: &str) -> Option<Vec<&str>> {
+        let t = s.trim();
+        let bytes = t.as_bytes();
+        let mut i = 0;
+        let mut parts: Vec<&str> = Vec::new();
+        while i < bytes.len() {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            // Optional prefix (b/r/u/br/rb etc.)
+            let mut j = i;
+            while j < bytes.len() && matches!(bytes[j], b'b' | b'B' | b'r' | b'R' | b'u' | b'U') && (j - i) < 2 {
+                j += 1;
+            }
+            if j >= bytes.len() || (bytes[j] != b'"' && bytes[j] != b'\'') {
+                return None;
+            }
+            let q = bytes[j];
+            let start = j + 1;
+            j += 1;
+            let mut closed = false;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == q {
+                    parts.push(&t[start..j]);
+                    j += 1;
+                    closed = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !closed {
+                return None;
+            }
+            i = j;
+        }
+        if parts.len() >= 2 {
+            Some(parts)
+        } else {
+            None
+        }
+    }
+
+    /// Parses Python f-strings (`f"..."`, `f'...'`), C# interpolated strings (`$"..."`),
+    /// and JS/TS template literals (`` `...${...}...` ``) into ordered `(is_expr, text)` chunks.
+    fn parse_interpolated_string_parts(s: &str) -> Option<Vec<(bool, String)>> {
+        let t = s.trim();
+        let (dollar_brace, quote, body) = if t.len() >= 2 && t.starts_with('`') && t.ends_with('`') {
+            (true, '`', &t[1..t.len() - 1])
+        } else {
+            let rest = t
+                .strip_prefix("fr")
+                .or_else(|| t.strip_prefix("rf"))
+                .or_else(|| t.strip_prefix("FR"))
+                .or_else(|| t.strip_prefix("RF"))
+                .or_else(|| t.strip_prefix("$@"))
+                .or_else(|| t.strip_prefix("@$"))
+                .or_else(|| t.strip_prefix('f'))
+                .or_else(|| t.strip_prefix('F'))
+                .or_else(|| t.strip_prefix('$'))?;
+            if rest.len() >= 2 && rest.starts_with('"') && rest.ends_with('"') {
+                (false, '"', &rest[1..rest.len() - 1])
+            } else if rest.len() >= 2 && rest.starts_with('\'') && rest.ends_with('\'') {
+                (false, '\'', &rest[1..rest.len() - 1])
+            } else {
+                return None;
+            }
+        };
+
+        let chars: Vec<char> = body.chars().collect();
+        let mut parts: Vec<(bool, String)> = Vec::new();
+        let mut lit = String::new();
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] == '\\' && i + 1 < chars.len() {
+                lit.push(chars[i]);
+                lit.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            // Reject compound expressions like `f"a" + f"b"` where an unescaped closing quote appears mid-string
+            if chars[i] == quote {
+                return None;
+            }
+            if !dollar_brace && chars[i] == '{' {
+                if i + 1 < chars.len() && chars[i + 1] == '{' {
+                    lit.push('{');
+                    i += 2;
+                    continue;
+                }
+                if !lit.is_empty() {
+                    parts.push((false, std::mem::take(&mut lit)));
+                }
+                i += 1;
+                let expr_start = i;
+                let mut depth = 1usize;
+                let mut in_q: Option<char> = None;
+                while i < chars.len() && depth > 0 {
+                    let c = chars[i];
+                    if let Some(q) = in_q {
+                        if c == '\\' {
+                            i += 2;
+                            continue;
+                        }
+                        if c == q {
+                            in_q = None;
+                        }
+                    } else if c == '"' || c == '\'' {
+                        in_q = Some(c);
+                    } else if c == '{' {
+                        depth += 1;
+                    } else if c == '}' {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+                if depth != 0 {
+                    return None;
+                }
+                let expr_str: String = chars[expr_start..i].iter().collect();
+                let expr_trim = expr_str.trim().to_string();
+                if !expr_trim.is_empty() {
+                    parts.push((true, expr_trim));
+                }
+                i += 1;
+                continue;
+            }
+            if !dollar_brace && chars[i] == '}' && i + 1 < chars.len() && chars[i + 1] == '}' {
+                lit.push('}');
+                i += 2;
+                continue;
+            }
+            if dollar_brace && chars[i] == '$' && i + 1 < chars.len() && chars[i + 1] == '{' {
+                if !lit.is_empty() {
+                    parts.push((false, std::mem::take(&mut lit)));
+                }
+                i += 2;
+                let expr_start = i;
+                let mut depth = 1usize;
+                let mut in_q: Option<char> = None;
+                while i < chars.len() && depth > 0 {
+                    let c = chars[i];
+                    if let Some(q) = in_q {
+                        if c == '\\' {
+                            i += 2;
+                            continue;
+                        }
+                        if c == q {
+                            in_q = None;
+                        }
+                    } else if c == '"' || c == '\'' || c == '`' {
+                        in_q = Some(c);
+                    } else if c == '{' {
+                        depth += 1;
+                    } else if c == '}' {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+                if depth != 0 {
+                    return None;
+                }
+                let expr_str: String = chars[expr_start..i].iter().collect();
+                let expr_trim = expr_str.trim().to_string();
+                if !expr_trim.is_empty() {
+                    parts.push((true, expr_trim));
+                }
+                i += 1;
+                continue;
+            }
+            lit.push(chars[i]);
+            i += 1;
+        }
+        if !lit.is_empty() || parts.is_empty() {
+            parts.push((false, lit));
+        }
+        Some(parts)
+    }
+
+    /// Detects byte-string literals (`b"..."`, `b'...'`, `B"..."`, `br"..."`, `rb"..."`),
+    /// byte constructors/encoders (`bytes(...)`, `[]byte(...)`, `.encode(...)`, `.as_bytes()`),
+    /// and variables bound with a `bytes` type hint.
+    pub fn is_bytes_expr(expr: &str, scope_tree: &ScopeTree) -> bool {
+        let t = expr.trim();
+        let has_byte_lit = (t.len() >= 3
+            && (t.starts_with("b\"") || t.starts_with("B\""))
+            && t.ends_with('"'))
+            || (t.len() >= 3
+                && (t.starts_with("b'") || t.starts_with("B'"))
+                && t.ends_with('\''))
+            || (t.len() >= 4
+                && (t.starts_with("br\"")
+                    || t.starts_with("rb\"")
+                    || t.starts_with("BR\"")
+                    || t.starts_with("RB\"")
+                    || t.starts_with("bR\"")
+                    || t.starts_with("rB\"")
+                    || t.starts_with("Br\"")
+                    || t.starts_with("Rb\""))
+                && t.ends_with('"'))
+            || (t.len() >= 4
+                && (t.starts_with("br'")
+                    || t.starts_with("rb'")
+                    || t.starts_with("BR'")
+                    || t.starts_with("RB'")
+                    || t.starts_with("bR'")
+                    || t.starts_with("rB'")
+                    || t.starts_with("Br'")
+                    || t.starts_with("Rb'"))
+                && t.ends_with('\''));
+        if has_byte_lit {
+            return true;
+        }
+        if ((t.starts_with("bytes(") || t.starts_with("[]byte(")) && t.ends_with(')'))
+            || t.ends_with(".encode()")
+            || t.ends_with(".as_bytes()")
+            || (t.contains(".encode(") && t.ends_with(')'))
+        {
+            return true;
+        }
+        if let Some(b) = scope_tree.resolve(t) {
+            if b.type_hint.to_lowercase().contains("bytes") {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn is_string_expr(expr: &str, scope_tree: &ScopeTree) -> bool {
         let trimmed = expr.trim();
-        if Self::strip_str_literal_quotes(trimmed).is_some() {
+        if Self::strip_str_literal_quotes(trimmed).is_some()
+            || Self::split_adjacent_str_literals(trimmed).is_some()
+            || Self::parse_interpolated_string_parts(trimmed).is_some()
+        {
             return true;
         }
         if trimmed.starts_with("input(") || trimmed == "input()" {
             return true;
         }
-        if (trimmed.starts_with("chr(") || trimmed.starts_with("String.fromCharCode("))
+        if (trimmed.starts_with("chr(")
+            || trimmed.starts_with("String.fromCharCode(")
+            || trimmed.starts_with("type(")
+            || trimmed.starts_with("typeof("))
             && trimmed.ends_with(')')
         {
             return true;
@@ -3171,13 +3718,18 @@ impl<'a> CodeGenerator<'a> {
         for s_suf in &[
             ".upper()", ".toUpperCase()", ".to_uppercase()",
             ".lower()", ".toLowerCase()", ".to_lowercase()",
-            ".strip()", ".trim()",
+            ".strip()", ".trim()", ".lstrip()", ".rstrip()",
+            ".capitalize()", ".title()", ".swapcase()",
         ] {
             if trimmed.ends_with(s_suf) {
                 return true;
             }
         }
-        for s_pat in &[".replace(", ".replaceAll(", ".char_at(", ".charAt(", ".substring(", ".substr("] {
+        for s_pat in &[
+            ".replace(", ".replaceAll(", ".char_at(", ".charAt(", ".substring(", ".substr(",
+            ".strip(", ".lstrip(", ".rstrip(", ".trim(", ".trimStart(", ".trimEnd(",
+            ".removeprefix(", ".removesuffix(", ".strip_prefix(", ".strip_suffix(",
+        ] {
             if let Some(lp) = trimmed.rfind(s_pat) {
                 if trimmed.ends_with(')') {
                     let rec = trimmed[..lp].trim();
@@ -3237,7 +3789,15 @@ impl<'a> CodeGenerator<'a> {
                     } else {
                         omni_parser::OmniParser::split_respecting_quotes(inner, ',').len()
                     };
-                    if let Some(b) = scope_tree.resolve(rec) {
+                    let resolved_rec: Option<SymbolBinding> = scope_tree.resolve(rec).cloned().or_else(|| {
+                    scope_tree.module_globals.get(rec).map(|glob_sym| SymbolBinding {
+                        name: rec.to_string(),
+                        llvm_ptr: glob_sym.clone(),
+                        type_hint: "i64".to_string(),
+                        is_scoped: false,
+                    })
+                });
+                if let Some(b) = resolved_rec {
                         if b.type_hint.starts_with("%struct.") {
                             let cls = b.type_hint.trim_start_matches("%struct.").trim_end_matches('*');
                             let def_cls = scope_tree.resolve_defining_class(cls, mname);
@@ -3265,8 +3825,17 @@ impl<'a> CodeGenerator<'a> {
             if parts.len() == 2 {
                 let rec = parts[0].trim();
                 let fld = parts[1].trim();
-                if let Some(b) = scope_tree.resolve(rec) {
-                    if b.type_hint.starts_with("%struct.") {
+                let resolved_rec: Option<SymbolBinding> = scope_tree.resolve(rec).cloned().or_else(|| {
+                    scope_tree.module_globals.get(rec).map(|glob_sym| SymbolBinding {
+                        name: rec.to_string(),
+                        llvm_ptr: glob_sym.clone(),
+                        type_hint: "i64".to_string(),
+                        is_scoped: false,
+                    })
+                });
+                if let Some(b) = resolved_rec {
+                    let any_class_prop = scope_tree.class_properties.values().any(|s| s.contains(fld));
+                    if b.type_hint.starts_with("%struct.") && !any_class_prop {
                         let cls_name = b.type_hint.trim_start_matches("%struct.").trim_end_matches('*');
                         return scope_tree
                             .class_field_types
@@ -3335,6 +3904,104 @@ impl<'a> CodeGenerator<'a> {
                 ));
                 return str_ptr;
             }
+        }
+        // 1a. Implicit adjacent string literal concatenation (`r"a" r"b"`, `"hello " "world"`)
+        if let Some(parts) = Self::split_adjacent_str_literals(trimmed) {
+            let mut acc: Option<String> = None;
+            for piece_text in parts {
+                if let Some((const_name, len)) = Self::find_string_constant(string_constants, piece_text) {
+                    let p = format!("%adj_str_{}", *temp_counter);
+                    *temp_counter += 1;
+                    ir.push_str(&format!(
+                        "  {} = getelementptr inbounds [{} x i8], [{} x i8]* {}, i64 0, i64 0\n",
+                        p, len, len, const_name
+                    ));
+                    acc = Some(match acc {
+                        None => p,
+                        Some(prev) => {
+                            let cat = format!("%adj_cat_{}", *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!("  {} = call i8* @__omni_str_concat(i8* {}, i8* {})\n", cat, prev, p));
+                            cat
+                        }
+                    });
+                }
+            }
+            if let Some(res) = acc {
+                return res;
+            }
+        }
+
+        // 1b. Polyglot interpolated strings (`f"..."`, `f'...'`, `$"..."`, `` `...${...}...` ``)
+        if let Some(parts) = Self::parse_interpolated_string_parts(trimmed) {
+            let mut acc: Option<String> = None;
+            for (is_expr, chunk) in parts {
+                let piece = if !is_expr {
+                    if let Some((const_name, len)) = Self::find_string_constant(string_constants, &chunk) {
+                        let p = format!("%fstr_lit_{}", *temp_counter);
+                        *temp_counter += 1;
+                        ir.push_str(&format!(
+                            "  {} = getelementptr inbounds [{} x i8], [{} x i8]* {}, i64 0, i64 0\n",
+                            p, len, len, const_name
+                        ));
+                        p
+                    } else {
+                        continue;
+                    }
+                } else if Self::is_string_expr(&chunk, scope_tree) {
+                    self.eval_str_ptr(&chunk, ir, scope_tree, string_constants, temp_counter)
+                } else {
+                    let tv = self.eval_typed(&chunk, ir, scope_tree, string_constants, temp_counter);
+                    match tv.ty {
+                        IrType::Ptr => tv.reg,
+                        IrType::F64 => {
+                            let s = format!("%fstr_f2s_{}", *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!("  {} = call i8* @__omni_float_to_str(double {})\n", s, tv.reg));
+                            s
+                        }
+                        IrType::I64 | IrType::I32 | IrType::I1 => {
+                            let v64 = self.coerce_to_i64(tv, ir, temp_counter);
+                            let s = format!("%fstr_i2s_{}", *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!("  {} = call i8* @__omni_int_to_str(i64 {})\n", s, v64));
+                            s
+                        }
+                        IrType::StructPtr(_) => {
+                            let raw = self.coerce_to_raw_i64_bits(tv, ir, temp_counter);
+                            let s = format!("%fstr_p2s_{}", *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!("  {} = call i8* @__omni_int_to_str(i64 {})\n", s, raw));
+                            s
+                        }
+                    }
+                };
+                acc = Some(match acc {
+                    None => piece,
+                    Some(prev) => {
+                        let c = format!("%fstr_cat_{}", *temp_counter);
+                        *temp_counter += 1;
+                        ir.push_str(&format!(
+                            "  {} = call i8* @__omni_str_concat(i8* {}, i8* {})\n",
+                            c, prev, piece
+                        ));
+                        c
+                    }
+                });
+            }
+            if let Some(res) = acc {
+                return res;
+            }
+            if let Some((const_name, len)) = Self::find_string_constant(string_constants, "") {
+                let p = format!("%fstr_empty_{}", *temp_counter);
+                *temp_counter += 1;
+                ir.push_str(&format!(
+                    "  {} = getelementptr inbounds [{} x i8], [{} x i8]* {}, i64 0, i64 0\n",
+                    p, len, len, const_name
+                ));
+                return p;
+            }
+            return "null".to_string();
         }
 
         if is_null_literal(trimmed) {
@@ -3411,9 +4078,6 @@ impl<'a> CodeGenerator<'a> {
                 }
                 return "null".to_string();
             }
-            if Self::is_string_expr(inner_t, scope_tree) {
-                return self.eval_str_ptr(inner_t, ir, scope_tree, string_constants, temp_counter);
-            }
             // Python 1-element tuple idiom `bytes((b,))`: allocate exact 2-byte `[b, 0]` buffer (safe even for `b == 0`)
             if inner_t.starts_with('(')
                 && inner_t.ends_with(')')
@@ -3433,34 +4097,11 @@ impl<'a> CodeGenerator<'a> {
                 return b_buf;
             }
             let tv = self.eval_typed(inner_t, ir, scope_tree, string_constants, temp_counter);
-            if tv.ty == IrType::Ptr {
-                // Convert `OmniSlice` of byte integers `[65, 66]` into a C byte buffer if slice, or pass C string through
-                let bid = *temp_counter;
-                *temp_counter += 1;
-                let sl_len = format!("%bytes_sllen_{}", bid);
-                let sl_alloc = format!("%bytes_slsz_{}", bid);
-                let out_buf = format!("%bytes_slbuf_{}", bid);
-                let idx_slot = format!("%bytes_slidx_{}", bid);
-                ir.push_str(&format!(
-                    "  {} = call i64 @__omni_slice_len(i8* {})\n  {} = add i64 {}, 1\n  {} = call i8* @malloc(i64 {})\n  {} = alloca i64\n  store i64 0, i64* {}\n  br label %bytes_sl_cond_{}\n\nbytes_sl_cond_{}:\n  %bsl_i_{} = load i64, i64* {}\n  %bsl_c_{} = icmp slt i64 %bsl_i_{}, {}\n  br i1 %bsl_c_{}, label %bytes_sl_body_{}, label %bytes_sl_done_{}\n\nbytes_sl_body_{}:\n  %bsl_v_{} = call i64 @__omni_slice_get(i8* {}, i64 %bsl_i_{})\n  %bsl_t_{} = trunc i64 %bsl_v_{} to i8\n  %bsl_p_{} = getelementptr inbounds i8, i8* {}, i64 %bsl_i_{}\n  store i8 %bsl_t_{}, i8* %bsl_p_{}\n  %bsl_n_{} = add i64 %bsl_i_{}, 1\n  store i64 %bsl_n_{}, i64* {}\n  br label %bytes_sl_cond_{}\n\nbytes_sl_done_{}:\n  %bsl_end_{} = getelementptr inbounds i8, i8* {}, i64 {}\n  store i8 0, i8* %bsl_end_{}\n",
-                    sl_len, tv.reg, sl_alloc, sl_len, out_buf, sl_alloc, idx_slot, idx_slot, bid,
-                    bid, bid, idx_slot, bid, bid, sl_len, bid, bid, bid,
-                    bid, bid, tv.reg, bid, bid, bid, bid, out_buf, bid, bid, bid, bid, bid, bid, idx_slot, bid,
-                    bid, bid, out_buf, sl_len, bid
-                ));
-                return out_buf;
-            }
-            let v64 = self.coerce_to_i64(tv, ir, temp_counter);
-            let clamped = format!("%bytes_clmp_{}", *temp_counter);
-            let is_neg = format!("%bytes_neg_{}", *temp_counter);
-            let sz1 = format!("%bytes_sz1_{}", *temp_counter);
-            let z_buf = format!("%bytes_zbuf_{}", *temp_counter);
+            let bits = self.coerce_to_raw_i64_bits(tv, ir, temp_counter);
+            let b_res = format!("%bytes_any_{}", *temp_counter);
             *temp_counter += 1;
-            ir.push_str(&format!(
-                "  {} = icmp slt i64 {}, 0\n  {} = select i1 {}, i64 0, i64 {}\n  {} = add i64 {}, 1\n  {} = call i8* @__omni_obj_alloc(i64 {}, i64 0)\n",
-                is_neg, v64, clamped, is_neg, v64, sz1, clamped, z_buf, sz1
-            ));
-            return z_buf;
+            ir.push_str(&format!("  {} = call i8* @__omni_bytes_from_any(i64 {})\n", b_res, bits));
+            return b_res;
         }
         if trimmed.starts_with("*(*[]byte)(unsafe.Pointer(") && trimmed.ends_with(')') {
             if let Some(brace_open) = trimmed.find('{') {
@@ -3521,13 +4162,15 @@ impl<'a> CodeGenerator<'a> {
             return self.eval_str_ptr(inner, ir, scope_tree, string_constants, temp_counter);
         }
 
-        // Polyglot string casts: Python `str(x)`, JS `String(x)`, Lua `tostring(x)`
+        // Polyglot string casts: Python `str(x)` / `str(bytes, encoding)`, JS `String(x)`, Lua `tostring(x)`
         for prefix in STRING_CAST_PREFIXES {
             if trimmed.starts_with(prefix) && trimmed.ends_with(')') {
                 let fn_ident = prefix.trim_end_matches('(');
                 if !scope_tree.known_functions.contains(fn_ident) {
                     let inner = trimmed[prefix.len()..trimmed.len() - 1].trim();
-                    return self.eval_str_ptr(inner, ir, scope_tree, string_constants, temp_counter);
+                    let args = omni_parser::OmniParser::split_respecting_quotes(inner, ',');
+                    let first_arg = args.first().map(|s| s.trim()).unwrap_or(inner);
+                    return self.eval_str_ptr(first_arg, ir, scope_tree, string_constants, temp_counter);
                 }
             }
         }
@@ -3550,11 +4193,13 @@ impl<'a> CodeGenerator<'a> {
             return input_ptr;
         }
 
-        // POSIX socket getpeername / recv returning `i8*` unless receiver is a user struct with that method.
+        // POSIX socket getpeername / recv returning `i8*` unless a class defines that method and receiver isn't an i32 fd.
         if let Some(lp) = trimmed.find(".getpeername(") {
             if !trimmed[..lp].contains('(') {
                 let rec = trimmed[..lp].trim();
-                if !scope_tree.has_user_struct_method(rec, "getpeername") {
+                let any_cls_has = scope_tree.method_defining_class.keys().any(|(_, m)| m == "getpeername");
+                let rec_is_i32_fd = scope_tree.resolve(rec).map(|b| b.type_hint == "i32").unwrap_or(false);
+                if !scope_tree.has_user_struct_method(rec, "getpeername") && !(any_cls_has && !rec_is_i32_fd) {
                     let r_fd = self.eval_val(rec, ir, scope_tree, string_constants, temp_counter);
                     let peer_ptr = format!("%peer_str_{}", *temp_counter);
                     *temp_counter += 1;
@@ -3566,7 +4211,9 @@ impl<'a> CodeGenerator<'a> {
         if let Some(lp) = trimmed.find(".recv(") {
             if !trimmed[..lp].contains('(') {
                 let rec = trimmed[..lp].trim();
-                if !scope_tree.has_user_struct_method(rec, "recv") {
+                let any_cls_has = scope_tree.method_defining_class.keys().any(|(_, m)| m == "recv");
+                let rec_is_i32_fd = scope_tree.resolve(rec).map(|b| b.type_hint == "i32").unwrap_or(false);
+                if !scope_tree.has_user_struct_method(rec, "recv") && !(any_cls_has && !rec_is_i32_fd) {
                     let inner = &trimmed[lp + 6..trimmed.len() - 1].trim();
                     let r_fd = self.eval_val(rec, ir, scope_tree, string_constants, temp_counter);
                     let max_bytes = if inner.is_empty() { "1024".to_string() } else { self.eval_val(inner, ir, scope_tree, string_constants, temp_counter) };
@@ -3579,11 +4226,40 @@ impl<'a> CodeGenerator<'a> {
         }
 
         if let Some(lp) = trimmed.find(".join(") {
-            if !trimmed[..lp].contains('(') {
-                let str_res = format!("%join_str_{}", *temp_counter);
-                *temp_counter += 1;
-                ir.push_str(&format!("  {} = call i8* @__omni_int_to_str(i64 0)\n", str_res));
-                return str_res;
+            if !trimmed[..lp].contains('(') && trimmed.ends_with(')') {
+                // Only match when the closing `)` of `.join(...)` is the final character of `trimmed`
+                // (so chained calls like `b"".join(lines).decode("iso-8859-1")` aren't mis-parsed).
+                let mut depth = 0i32;
+                let mut in_sq = false;
+                let mut in_dq = false;
+                let mut matching_close: Option<usize> = None;
+                let bytes = trimmed.as_bytes();
+                let mut ci = lp + 5;
+                while ci < bytes.len() {
+                    let b = bytes[ci];
+                    if (in_sq || in_dq) && b == b'\\' { ci += 2; continue; }
+                    if b == b'\'' && !in_dq { in_sq = !in_sq; }
+                    else if b == b'"' && !in_sq { in_dq = !in_dq; }
+                    else if !in_sq && !in_dq {
+                        if b == b'(' { depth += 1; }
+                        else if b == b')' {
+                            depth -= 1;
+                            if depth == 0 { matching_close = Some(ci); break; }
+                        }
+                    }
+                    ci += 1;
+                }
+                if matching_close == Some(trimmed.len() - 1) {
+                    let sep_expr = trimmed[..lp].trim();
+                    let arg_expr = trimmed[lp + 6..trimmed.len() - 1].trim();
+                    let sep_p = self.eval_str_ptr(sep_expr, ir, scope_tree, string_constants, temp_counter);
+                    let sl_tv = self.eval_typed(arg_expr, ir, scope_tree, string_constants, temp_counter);
+                    let sl_p = self.coerce_to_ptr(sl_tv, ir, temp_counter);
+                    let str_res = format!("%join_str_{}", *temp_counter);
+                    *temp_counter += 1;
+                    ir.push_str(&format!("  {} = call i8* @__omni_str_join(i8* {}, i8* {})\n", str_res, sep_p, sl_p));
+                    return str_res;
+                }
             }
         }
 
@@ -3608,8 +4284,17 @@ impl<'a> CodeGenerator<'a> {
             if parts.len() == 2 {
                 let rec = parts[0].trim();
                 let fld = parts[1].trim();
-                if let Some(b) = scope_tree.resolve(rec) {
-                    if b.type_hint.starts_with("%struct.") {
+                let resolved_rec: Option<SymbolBinding> = scope_tree.resolve(rec).cloned().or_else(|| {
+                    scope_tree.module_globals.get(rec).map(|glob_sym| SymbolBinding {
+                        name: rec.to_string(),
+                        llvm_ptr: glob_sym.clone(),
+                        type_hint: "i64".to_string(),
+                        is_scoped: false,
+                    })
+                });
+                if let Some(b) = resolved_rec {
+                    let any_class_prop = scope_tree.class_properties.values().any(|s| s.contains(fld));
+                    if b.type_hint.starts_with("%struct.") && !any_class_prop {
                         let cls_name = b.type_hint.trim_start_matches("%struct.").trim_end_matches('*');
                         if let Some(&f_idx) = scope_tree.class_fields.get(cls_name).and_then(|m| m.get(fld)) {
                             let is_float_fld = scope_tree
@@ -4014,7 +4699,78 @@ impl<'a> CodeGenerator<'a> {
                         ir.push_str(&format!("  call void @__omni_c_return_ptr(i8* {})\n", r));
                         return Some(TypedValue { reg: r, ty: IrType::Ptr });
                     }
-                    "list" if args.len() == 1 => {
+                    "print" | "println" => {
+                        for (idx, a) in args.iter().enumerate() {
+                            let arg_s = a.value.slice(full_expr).trim();
+                            let pfn = if idx + 1 == args.len() {
+                                "__omni_print_str"
+                            } else {
+                                "__omni_print_str_inline"
+                            };
+                            self.emit_typed_print_arg(arg_s, pfn, ir, scope_tree, string_constants, temp_counter);
+                        }
+                        if args.is_empty() {
+                            ir.push_str("  call i32 @putchar(i32 10)\n");
+                        }
+                        ir.push_str("  call void @__omni_c_return_ptr(i8* null)\n");
+                        return Some(TypedValue { reg: "null".to_string(), ty: IrType::Ptr });
+                    }
+                    "dict" | "OrderedDict" | "defaultdict" | "HashMap" | "Map" if args.is_empty() => {
+                        let r = format!("%empty_map_{}", *temp_counter);
+                        *temp_counter += 1;
+                        ir.push_str(&format!(
+                            "  {} = call i8* @__omni_map_create(i64 8)\n  call void @__omni_c_return_ptr(i8* {})\n",
+                            r, r
+                        ));
+                        return Some(TypedValue { reg: r, ty: IrType::Ptr });
+                    }
+                    "list" | "set" | "tuple" | "frozenset" if args.is_empty() => {
+                        let r = format!("%empty_slice_{}", *temp_counter);
+                        *temp_counter += 1;
+                        ir.push_str(&format!(
+                            "  {} = call i8* @__omni_slice_create(i64 4)\n  call void @__omni_c_return_ptr(i8* {})\n",
+                            r, r
+                        ));
+                        return Some(TypedValue { reg: r, ty: IrType::Ptr });
+                    }
+                    "bytearray" | "bytes" if args.is_empty() => {
+                        if let Some((cname, clen)) = Self::find_string_constant(string_constants, "") {
+                            let p = format!("%empty_bytes_{}", *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!(
+                                "  {} = getelementptr inbounds [{} x i8], [{} x i8]* {}, i64 0, i64 0\n  call void @__omni_c_return_ptr(i8* {})\n",
+                                p, clen, clen, cname, p
+                            ));
+                            return Some(TypedValue { reg: p, ty: IrType::Ptr });
+                        }
+                    }
+                    "bytearray" | "bytes" if args.len() == 1 => {
+                        let arg_s = args[0].value.slice(full_expr).trim();
+                        let atv = self.eval_typed(arg_s, ir, scope_tree, string_constants, temp_counter);
+                        let bits = self.coerce_to_raw_i64_bits(atv, ir, temp_counter);
+                        let res = format!("%bytes_any_{}", *temp_counter);
+                        *temp_counter += 1;
+                        ir.push_str(&format!(
+                            "  {} = call i8* @__omni_bytes_from_any(i64 {})\n  call void @__omni_c_return_ptr(i8* {})\n",
+                            res, bits, res
+                        ));
+                        return Some(TypedValue { reg: res, ty: IrType::Ptr });
+                    }
+                    "callable" if args.len() == 1 => {
+                        let arg_s = args[0].value.slice(full_expr).trim();
+                        let atv = self.eval_typed(arg_s, ir, scope_tree, string_constants, temp_counter);
+                        let ap = self.coerce_to_ptr(atv, ir, temp_counter);
+                        let pk = format!("%callable_pk_{}", *temp_counter);
+                        let cmp = format!("%callable_c_{}", *temp_counter);
+                        let res = format!("%callable_r_{}", *temp_counter);
+                        *temp_counter += 1;
+                        ir.push_str(&format!(
+                            "  {} = call i64 @__omni_ptr_kind(i8* {})\n  {} = icmp eq i64 {}, 4\n  {} = zext i1 {} to i64\n",
+                            pk, ap, cmp, pk, res, cmp
+                        ));
+                        return Some(TypedValue { reg: res, ty: IrType::I64 });
+                    }
+                    "list" | "set" | "tuple" | "frozenset" if args.len() == 1 => {
                         let arg_s = args[0].value.slice(full_expr).trim();
                         if Self::is_string_expr(arg_s, scope_tree) {
                             let s_ptr = self.eval_str_ptr(arg_s, ir, scope_tree, string_constants, temp_counter);
@@ -4023,7 +4779,151 @@ impl<'a> CodeGenerator<'a> {
                             ir.push_str(&format!("  {} = call i8* @__omni_str_to_chars(i8* {})\n", r, s_ptr));
                             ir.push_str(&format!("  call void @__omni_c_return_ptr(i8* {})\n", r));
                             return Some(TypedValue { reg: r, ty: IrType::Ptr });
+                        } else {
+                            let tv = self.eval_typed(arg_s, ir, scope_tree, string_constants, temp_counter);
+                            let p = self.coerce_to_ptr(tv, ir, temp_counter);
+                            ir.push_str(&format!("  call void @__omni_c_return_ptr(i8* {})\n", p));
+                            return Some(TypedValue { reg: p, ty: IrType::Ptr });
                         }
+                    }
+                    "type" | "typeof" if args.len() == 1 => {
+                        let arg_s = args[0].value.slice(full_expr).trim();
+                        // Runtime-tagged heterogeneous slice element reference (e.g. `for item in mixed: type(item)`)
+                        if let Some(b) = scope_tree.resolve(arg_s) {
+                            if let Some(rest) = b.type_hint.strip_prefix("i64 (omni_elem_ref:") {
+                                if let Some(inner) = rest.strip_suffix(')') {
+                                    if let Some((src_reg, idx_reg)) = inner.split_once(':') {
+                                        let r = format!("%ty_elem_{}", *temp_counter);
+                                        *temp_counter += 1;
+                                        ir.push_str(&format!(
+                                            "  {} = call i8* @__omni_slice_elem_type(i8* {}, i64 {})\n  call void @__omni_c_return_ptr(i8* {})\n",
+                                            r, src_reg, idx_reg, r
+                                        ));
+                                        return Some(TypedValue { reg: r, ty: IrType::Ptr });
+                                    }
+                                }
+                            }
+                            if let Some(cls) = b.type_hint.strip_prefix("%struct.").and_then(|s| s.strip_suffix('*')) {
+                                if let Some((cn, clen)) = Self::find_string_constant(string_constants, cls) {
+                                    let r = format!("%ty_cls_{}", *temp_counter);
+                                    *temp_counter += 1;
+                                    ir.push_str(&format!(
+                                        "  {} = getelementptr inbounds [{} x i8], [{} x i8]* {}, i64 0, i64 0\n  call void @__omni_c_return_ptr(i8* {})\n",
+                                        r, clen, clen, cn, r
+                                    ));
+                                    return Some(TypedValue { reg: r, ty: IrType::Ptr });
+                                }
+                            }
+                            let th = b.type_hint.as_str();
+                            let tl = th.to_lowercase();
+                            if th == "i64" {
+                                // Check for OMNI_NULL_SENTINEL at runtime so `x = None; type(x)` -> "NoneType"
+                                let ld = format!("%ty_i64_{}", *temp_counter);
+                                *temp_counter += 1;
+                                let is_null = format!("%ty_isnull_{}", *temp_counter);
+                                *temp_counter += 1;
+                                let tag_reg = format!("%ty_tag_{}", *temp_counter);
+                                *temp_counter += 1;
+                                let r = format!("%ty_name_{}", *temp_counter);
+                                *temp_counter += 1;
+                                ir.push_str(&format!(
+                                    "  {} = load i64, i64* {}\n  {} = icmp eq i64 {}, {}\n  {} = select i1 {}, i64 7, i64 0\n  {} = call i8* @__omni_type_name(i64 {})\n  call void @__omni_c_return_ptr(i8* {})\n",
+                                    ld, b.llvm_ptr, is_null, ld, OMNI_NULL_SENTINEL, tag_reg, is_null, r, tag_reg, r
+                                ));
+                                return Some(TypedValue { reg: r, ty: IrType::Ptr });
+                            }
+                            let tag: i64 = if th.contains("omni_slice") {
+                                5
+                            } else if th.contains("omni_map") {
+                                6
+                            } else if th.contains("omni_chan") {
+                                8
+                            } else if th.contains("omni_fn") {
+                                9
+                            } else if tl.contains("bytes") {
+                                3
+                            } else if is_string_type_hint(th) {
+                                2
+                            } else if th == "double" || is_float_type_hint(th) {
+                                1
+                            } else if tl == "bool" || th == "i1" {
+                                4
+                            } else if th.starts_with("%struct.") {
+                                10
+                            } else {
+                                0
+                            };
+                            let r = format!("%ty_name_{}", *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!(
+                                "  {} = call i8* @__omni_type_name(i64 {})\n  call void @__omni_c_return_ptr(i8* {})\n",
+                                r, tag, r
+                            ));
+                            return Some(TypedValue { reg: r, ty: IrType::Ptr });
+                        }
+                        // Unbound identifier referencing a known function
+                        if !arg_s.contains('(') && scope_tree.known_functions.contains(arg_s) {
+                            let r = format!("%ty_name_{}", *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!(
+                                "  {} = call i8* @__omni_type_name(i64 9)\n  call void @__omni_c_return_ptr(i8* {})\n",
+                                r, r
+                            ));
+                            return Some(TypedValue { reg: r, ty: IrType::Ptr });
+                        }
+                        // Expression / literal classification
+                        let expr_tag: Option<i64> = if is_null_literal(arg_s) {
+                            Some(7)
+                        } else if matches!(arg_s, "true" | "false" | "True" | "False") {
+                            Some(4)
+                        } else if Self::is_bytes_expr(arg_s, scope_tree) {
+                            Some(3)
+                        } else if Self::is_string_expr(arg_s, scope_tree) {
+                            Some(2)
+                        } else if arg_s.starts_with('[') && arg_s.ends_with(']') {
+                            Some(5)
+                        } else if arg_s.starts_with('{') && arg_s.ends_with('}') {
+                            Some(6)
+                        } else {
+                            None
+                        };
+                        let tag: i64 = if let Some(t) = expr_tag {
+                            t
+                        } else {
+                            let tv = self.eval_typed(arg_s, ir, scope_tree, string_constants, temp_counter);
+                            match tv.ty {
+                                IrType::F64 => 1,
+                                IrType::I1 => 4,
+                                IrType::I64 | IrType::I32 => 0,
+                                IrType::StructPtr(ref cls) => {
+                                    if let Some((cn, clen)) = Self::find_string_constant(string_constants, cls) {
+                                        let r = format!("%ty_cls_{}", *temp_counter);
+                                        *temp_counter += 1;
+                                        ir.push_str(&format!(
+                                            "  {} = getelementptr inbounds [{} x i8], [{} x i8]* {}, i64 0, i64 0\n  call void @__omni_c_return_ptr(i8* {})\n",
+                                            r, clen, clen, cn, r
+                                        ));
+                                        return Some(TypedValue { reg: r, ty: IrType::Ptr });
+                                    }
+                                    10
+                                }
+                                IrType::Ptr => {
+                                    let (is_map, sub_opt) = Self::resolve_collection_target_info(arg_s, scope_tree);
+                                    if sub_opt.is_some() {
+                                        if is_map { 6 } else { 5 }
+                                    } else {
+                                        2
+                                    }
+                                }
+                            }
+                        };
+                        let r = format!("%ty_name_{}", *temp_counter);
+                        *temp_counter += 1;
+                        ir.push_str(&format!(
+                            "  {} = call i8* @__omni_type_name(i64 {})\n  call void @__omni_c_return_ptr(i8* {})\n",
+                            r, tag, r
+                        ));
+                        return Some(TypedValue { reg: r, ty: IrType::Ptr });
                     }
                     _ => {}
                 }
@@ -4092,13 +4992,102 @@ impl<'a> CodeGenerator<'a> {
                             ir.push_str(&format!("  call void @__omni_c_return_ptr(i8* {})\n", r));
                             return Some(TypedValue { reg: r, ty: IrType::Ptr });
                         }
-                        "strip" | "trim" if args.is_empty() => {
+                        "strip" | "trim" | "Trim" | "trim_matches" if args.len() <= 1 => {
                             let s_ptr = self.eval_str_ptr(target_s, ir, scope_tree, string_constants, temp_counter);
                             let r = format!("%s_tr_{}", *temp_counter);
                             *temp_counter += 1;
-                            ir.push_str(&format!("  {} = call i8* @__omni_str_trim(i8* {})\n", r, s_ptr));
+                            if args.is_empty() {
+                                ir.push_str(&format!("  {} = call i8* @__omni_str_trim(i8* {})\n", r, s_ptr));
+                            } else {
+                                let c_ptr = self.eval_str_ptr(args[0].value.slice(full_expr).trim(), ir, scope_tree, string_constants, temp_counter);
+                                ir.push_str(&format!("  {} = call i8* @__omni_str_strip(i8* {}, i8* {}, i64 0)\n", r, s_ptr, c_ptr));
+                            }
                             ir.push_str(&format!("  call void @__omni_c_return_ptr(i8* {})\n", r));
                             return Some(TypedValue { reg: r, ty: IrType::Ptr });
+                        }
+                        "lstrip" | "trimStart" | "trimLeft" | "trim_start" | "TrimStart" | "trim_start_matches" if args.len() <= 1 => {
+                            let s_ptr = self.eval_str_ptr(target_s, ir, scope_tree, string_constants, temp_counter);
+                            let c_ptr = if args.is_empty() {
+                                "null".to_string()
+                            } else {
+                                self.eval_str_ptr(args[0].value.slice(full_expr).trim(), ir, scope_tree, string_constants, temp_counter)
+                            };
+                            let r = format!("%s_lstr_{}", *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!("  {} = call i8* @__omni_str_strip(i8* {}, i8* {}, i64 1)\n", r, s_ptr, c_ptr));
+                            ir.push_str(&format!("  call void @__omni_c_return_ptr(i8* {})\n", r));
+                            return Some(TypedValue { reg: r, ty: IrType::Ptr });
+                        }
+                        "rstrip" | "trimEnd" | "trimRight" | "trim_end" | "TrimEnd" | "trim_end_matches" if args.len() <= 1 => {
+                            let s_ptr = self.eval_str_ptr(target_s, ir, scope_tree, string_constants, temp_counter);
+                            let c_ptr = if args.is_empty() {
+                                "null".to_string()
+                            } else {
+                                self.eval_str_ptr(args[0].value.slice(full_expr).trim(), ir, scope_tree, string_constants, temp_counter)
+                            };
+                            let r = format!("%s_rstr_{}", *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!("  {} = call i8* @__omni_str_strip(i8* {}, i8* {}, i64 2)\n", r, s_ptr, c_ptr));
+                            ir.push_str(&format!("  call void @__omni_c_return_ptr(i8* {})\n", r));
+                            return Some(TypedValue { reg: r, ty: IrType::Ptr });
+                        }
+                        "removeprefix" | "strip_prefix" | "TrimPrefix" if args.len() == 1 => {
+                            let s_ptr = self.eval_str_ptr(target_s, ir, scope_tree, string_constants, temp_counter);
+                            let a_ptr = self.eval_str_ptr(args[0].value.slice(full_expr).trim(), ir, scope_tree, string_constants, temp_counter);
+                            let r = format!("%s_rmp_{}", *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!("  {} = call i8* @__omni_str_remove_affix(i8* {}, i8* {}, i64 0)\n", r, s_ptr, a_ptr));
+                            ir.push_str(&format!("  call void @__omni_c_return_ptr(i8* {})\n", r));
+                            return Some(TypedValue { reg: r, ty: IrType::Ptr });
+                        }
+                        "removesuffix" | "strip_suffix" | "TrimSuffix" if args.len() == 1 => {
+                            let s_ptr = self.eval_str_ptr(target_s, ir, scope_tree, string_constants, temp_counter);
+                            let a_ptr = self.eval_str_ptr(args[0].value.slice(full_expr).trim(), ir, scope_tree, string_constants, temp_counter);
+                            let r = format!("%s_rms_{}", *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!("  {} = call i8* @__omni_str_remove_affix(i8* {}, i8* {}, i64 1)\n", r, s_ptr, a_ptr));
+                            ir.push_str(&format!("  call void @__omni_c_return_ptr(i8* {})\n", r));
+                            return Some(TypedValue { reg: r, ty: IrType::Ptr });
+                        }
+                        "rfind" | "lastIndexOf" | "rindex" if args.len() == 1 => {
+                            let s_ptr = self.eval_str_ptr(target_s, ir, scope_tree, string_constants, temp_counter);
+                            let n_ptr = self.eval_str_ptr(args[0].value.slice(full_expr).trim(), ir, scope_tree, string_constants, temp_counter);
+                            let r = format!("%s_rfind_{}", *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!("  {} = call i64 @__omni_str_rfind(i8* {}, i8* {})\n", r, s_ptr, n_ptr));
+                            return Some(TypedValue { reg: r, ty: IrType::I64 });
+                        }
+                        "count" if args.len() == 1 => {
+                            let s_ptr = self.eval_str_ptr(target_s, ir, scope_tree, string_constants, temp_counter);
+                            let n_ptr = self.eval_str_ptr(args[0].value.slice(full_expr).trim(), ir, scope_tree, string_constants, temp_counter);
+                            let r = format!("%s_cnt_{}", *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!("  {} = call i64 @__omni_str_count(i8* {}, i8* {})\n", r, s_ptr, n_ptr));
+                            return Some(TypedValue { reg: r, ty: IrType::I64 });
+                        }
+                        "capitalize" | "title" | "swapcase" if args.is_empty() => {
+                            let op = match m { "capitalize" => 0, "title" => 1, _ => 2 };
+                            let s_ptr = self.eval_str_ptr(target_s, ir, scope_tree, string_constants, temp_counter);
+                            let r = format!("%s_case_{}", *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!("  {} = call i8* @__omni_str_case_op(i8* {}, i64 {})\n", r, s_ptr, op));
+                            ir.push_str(&format!("  call void @__omni_c_return_ptr(i8* {})\n", r));
+                            return Some(TypedValue { reg: r, ty: IrType::Ptr });
+                        }
+                        "isdigit" | "isnumeric" | "isdecimal" | "isalpha" | "isalnum" | "isspace" | "islower" | "isupper" if args.is_empty() => {
+                            let cls = match m {
+                                "isdigit" | "isnumeric" | "isdecimal" => 0,
+                                "isalpha" => 1,
+                                "isalnum" => 2,
+                                "isspace" => 3,
+                                "islower" => 4,
+                                _ => 5,
+                            };
+                            let s_ptr = self.eval_str_ptr(target_s, ir, scope_tree, string_constants, temp_counter);
+                            let r = format!("%s_cls_{}", *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!("  {} = call i64 @__omni_str_is_class(i8* {}, i64 {})\n", r, s_ptr, cls));
+                            return Some(TypedValue { reg: r, ty: IrType::I64 });
                         }
                         "char_at" | "charAt" if args.len() == 1 => {
                             let s_ptr = self.eval_str_ptr(target_s, ir, scope_tree, string_constants, temp_counter);
@@ -4143,12 +5132,18 @@ impl<'a> CodeGenerator<'a> {
                             ir.push_str(&format!("  {} = call i64 @__omni_str_ends_with(i8* {}, i8* {})\n", r, s_ptr, p_ptr));
                             return Some(TypedValue { reg: r, ty: IrType::I64 });
                         }
-                        "find" | "indexOf" if args.len() == 1 => {
+                        "find" | "indexOf" if args.len() == 1 || args.len() == 2 || args.len() == 3 => {
                             let s_ptr = self.eval_str_ptr(target_s, ir, scope_tree, string_constants, temp_counter);
                             let p_ptr = self.eval_str_ptr(args[0].value.slice(full_expr).trim(), ir, scope_tree, string_constants, temp_counter);
                             let r = format!("%s_fnd_{}", *temp_counter);
                             *temp_counter += 1;
-                            ir.push_str(&format!("  {} = call i64 @__omni_str_find(i8* {}, i8* {})\n", r, s_ptr, p_ptr));
+                            if args.len() == 1 {
+                                ir.push_str(&format!("  {} = call i64 @__omni_str_find(i8* {}, i8* {})\n", r, s_ptr, p_ptr));
+                            } else {
+                                let st_tv = self.eval_typed(args[1].value.slice(full_expr).trim(), ir, scope_tree, string_constants, temp_counter);
+                                let st_64 = self.coerce_to_i64(st_tv, ir, temp_counter);
+                                ir.push_str(&format!("  {} = call i64 @__omni_str_find_from(i8* {}, i8* {}, i64 {})\n", r, s_ptr, p_ptr, st_64));
+                            }
                             return Some(TypedValue { reg: r, ty: IrType::I64 });
                         }
                         "replace" | "replaceAll" if args.len() == 2 => {
@@ -4201,6 +5196,81 @@ impl<'a> CodeGenerator<'a> {
                             ir.push_str(&format!("  call void @__omni_c_return_ptr(i8* {})\n", r));
                             return Some(TypedValue { reg: r, ty: IrType::Ptr });
                         }
+                        "format" if !args.is_empty() => {
+                            let mut cur = self.eval_str_ptr(target_s, ir, scope_tree, string_constants, temp_counter);
+                            for (idx, arg) in args.iter().enumerate() {
+                                let val_expr = arg.value.slice(full_expr).trim();
+                                let val_s = if Self::is_string_expr(val_expr, scope_tree) {
+                                    self.eval_str_ptr(val_expr, ir, scope_tree, string_constants, temp_counter)
+                                } else {
+                                    let vtv = self.eval_typed(val_expr, ir, scope_tree, string_constants, temp_counter);
+                                    match vtv.ty {
+                                        IrType::Ptr => vtv.reg,
+                                        IrType::F64 => {
+                                            let s = format!("%fmt_f2s_{}", *temp_counter);
+                                            *temp_counter += 1;
+                                            ir.push_str(&format!("  {} = call i8* @__omni_float_to_str(double {})\n", s, vtv.reg));
+                                            s
+                                        }
+                                        _ => {
+                                            let vi = self.coerce_to_i64(vtv, ir, temp_counter);
+                                            let s = format!("%fmt_i2s_{}", *temp_counter);
+                                            *temp_counter += 1;
+                                            ir.push_str(&format!("  {} = call i8* @__omni_int_to_str(i64 {})\n", s, vi));
+                                            s
+                                        }
+                                    }
+                                };
+                                let placeholder = if let Some(ref kw) = arg.name {
+                                    format!("{{{}}}", kw)
+                                } else {
+                                    format!("{{{}}}", idx)
+                                };
+                                if let Some((cname, clen)) = Self::find_string_constant(string_constants, &placeholder) {
+                                    let pat_p = format!("%fmt_pat_{}", *temp_counter);
+                                    let nxt = format!("%fmt_rep_{}", *temp_counter);
+                                    *temp_counter += 1;
+                                    ir.push_str(&format!(
+                                        "  {} = getelementptr inbounds [{} x i8], [{} x i8]* {}, i64 0, i64 0\n",
+                                        pat_p, clen, clen, cname
+                                    ));
+                                    ir.push_str(&format!(
+                                        "  {} = call i8* @__omni_str_replace(i8* {}, i8* {}, i8* {})\n",
+                                        nxt, cur, pat_p, val_s
+                                    ));
+                                    cur = nxt;
+                                }
+                            }
+                            ir.push_str(&format!("  call void @__omni_c_return_ptr(i8* {})\n", cur));
+                            return Some(TypedValue { reg: cur, ty: IrType::Ptr });
+                        }
+                        "partition" | "rpartition" if args.len() == 1 => {
+                            let s_ptr = self.eval_str_ptr(target_s, ir, scope_tree, string_constants, temp_counter);
+                            let sep_p = self.eval_str_ptr(args[0].value.slice(full_expr).trim(), ir, scope_tree, string_constants, temp_counter);
+                            let fn_sym = if field == "rpartition" { "@__omni_str_rpartition" } else { "@__omni_str_partition" };
+                            let r = format!("%s_part_{}", *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!("  {} = call i8* {}(i8* {}, i8* {})\n", r, fn_sym, s_ptr, sep_p));
+                            ir.push_str(&format!("  call void @__omni_c_return_ptr(i8* {})\n", r));
+                            return Some(TypedValue { reg: r, ty: IrType::Ptr });
+                        }
+                        "join" if args.len() == 1 => {
+                            let sep_p = self.eval_str_ptr(target_s, ir, scope_tree, string_constants, temp_counter);
+                            let sl_tv = self.eval_typed(args[0].value.slice(full_expr).trim(), ir, scope_tree, string_constants, temp_counter);
+                            let sl_p = self.coerce_to_ptr(sl_tv, ir, temp_counter);
+                            let r = format!("%s_join_{}", *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!("  {} = call i8* @__omni_str_join(i8* {}, i8* {})\n", r, sep_p, sl_p));
+                            ir.push_str(&format!("  call void @__omni_c_return_ptr(i8* {})\n", r));
+                            return Some(TypedValue { reg: r, ty: IrType::Ptr });
+                        }
+                        "isascii" | "is_ascii" if args.is_empty() => {
+                            let s_ptr = self.eval_str_ptr(target_s, ir, scope_tree, string_constants, temp_counter);
+                            let r = format!("%s_asc_{}", *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!("  {} = call i64 @__omni_str_isascii(i8* {})\n", r, s_ptr));
+                            return Some(TypedValue { reg: r, ty: IrType::I64 });
+                        }
                         _ => {}
                     }
                 }
@@ -4249,6 +5319,17 @@ impl<'a> CodeGenerator<'a> {
                                 *temp_counter += 1;
                                 ir.push_str(&format!("  {} = call i64 @__omni_slice_contains(i8* {}, i64 {}, i64 {})\n", r, ld, v64, is_str));
                                 return Some(TypedValue { reg: r, ty: IrType::I64 });
+                            }
+                            "insert" if args.len() == 2 => {
+                                let ld = format!("%abd_sl_ld_{}", *temp_counter);
+                                *temp_counter += 1;
+                                ir.push_str(&format!("  {} = load i8*, i8** {}\n", ld, b.llvm_ptr));
+                                let itv = self.eval_typed(args[0].value.slice(full_expr).trim(), ir, scope_tree, string_constants, temp_counter);
+                                let i64_idx = self.coerce_to_i64(itv, ir, temp_counter);
+                                let vtv = self.eval_typed(args[1].value.slice(full_expr).trim(), ir, scope_tree, string_constants, temp_counter);
+                                let v64 = self.coerce_to_raw_i64_bits(vtv, ir, temp_counter);
+                                ir.push_str(&format!("  call void @__omni_slice_insert(i8* {}, i64 {}, i64 {})\n", ld, i64_idx, v64));
+                                return Some(TypedValue { reg: "0".to_string(), ty: IrType::I64 });
                             }
                             _ => {}
                         }
@@ -4317,6 +5398,13 @@ impl<'a> CodeGenerator<'a> {
                                 let r = format!("%abd_mp_vals_{}", *temp_counter);
                                 *temp_counter += 2;
                                 ir.push_str(&format!("  {} = load i8*, i8** {}\n  {} = call i8* @__omni_map_values(i8* {})\n  call void @__omni_c_return_ptr(i8* {})\n", ld, b.llvm_ptr, r, ld, r));
+                                return Some(TypedValue { reg: r, ty: IrType::Ptr });
+                            }
+                            "copy" if args.is_empty() => {
+                                let ld = format!("%abd_mp_ld_{}", *temp_counter);
+                                let r = format!("%abd_mp_cpy_{}", *temp_counter);
+                                *temp_counter += 2;
+                                ir.push_str(&format!("  {} = load i8*, i8** {}\n  {} = call i8* @__omni_map_copy(i8* {})\n  call void @__omni_c_return_ptr(i8* {})\n", ld, b.llvm_ptr, r, ld, r));
                                 return Some(TypedValue { reg: r, ty: IrType::Ptr });
                             }
                             "update" if args.len() == 1 => {
@@ -4486,25 +5574,69 @@ impl<'a> CodeGenerator<'a> {
     ) -> TypedValue {
         let trimmed = expr.trim();
         if trimmed.starts_with('(') && trimmed.ends_with(')') {
-            let mut depth = 0;
+            let mut depth = 0i32;
             let mut wraps_all = true;
+            let mut in_sq = false;
+            let mut in_dq = false;
+            let mut esc = false;
             let chars: Vec<char> = trimmed.chars().collect();
             for (idx, &c) in chars.iter().enumerate() {
-                if c == '(' { depth += 1; }
-                else if c == ')' { depth -= 1; }
-                if depth == 0 && idx < chars.len() - 1 {
-                    wraps_all = false;
-                    break;
+                if esc { esc = false; continue; }
+                if c == '\\' && (in_sq || in_dq) { esc = true; continue; }
+                if c == '\'' && !in_dq { in_sq = !in_sq; continue; }
+                if c == '"' && !in_sq { in_dq = !in_dq; continue; }
+                if !in_sq && !in_dq {
+                    if c == '(' { depth += 1; }
+                    else if c == ')' { depth -= 1; }
+                    if depth == 0 && idx < chars.len() - 1 {
+                        wraps_all = false;
+                        break;
+                    }
                 }
             }
             if wraps_all {
                 let inner = trimmed[1..trimmed.len() - 1].trim();
-                if !inner.contains(',') {
+                if inner.contains(" for ") && inner.contains(" in ") {
+                    // Fall through to generator expression comprehension lowering below
+                } else {
+                if inner.is_empty() {
+                    let slice_res = format!("%tup_empty_{}", *temp_counter);
+                    *temp_counter += 1;
+                    ir.push_str(&format!("  {} = call i8* @__omni_slice_create(i64 4)\n", slice_res));
+                    ir.push_str(&format!("  call void @__omni_c_return_ptr(i8* {})\n", slice_res));
+                    return TypedValue { reg: slice_res, ty: IrType::Ptr };
+                }
+                let parts = omni_parser::OmniParser::split_respecting_quotes(inner, ',');
+                let has_top_comma = parts.len() > 1 || inner.ends_with(',');
+                if !has_top_comma {
                     return self.eval_typed(inner, ir, scope_tree, string_constants, temp_counter);
-                } else if let Some(single_tuple_elem) = inner.strip_suffix(',') {
-                    if !single_tuple_elem.contains(',') {
-                        return self.eval_typed(single_tuple_elem.trim(), ir, scope_tree, string_constants, temp_counter);
+                } else {
+                    let elems: Vec<&str> = parts.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+                    let cap = elems.len().max(4);
+                    let slice_res = format!("%rval_tup_{}", *temp_counter);
+                    *temp_counter += 1;
+                    ir.push_str(&format!("  {} = call i8* @__omni_slice_create(i64 {})\n", slice_res, cap));
+                    for es in &elems {
+                        let etv = self.eval_typed(es, ir, scope_tree, string_constants, temp_counter);
+                        let etag = Self::infer_elem_tag_from_expr(es, &etv.ty, scope_tree);
+                        let ekind: i64 = if is_null_literal(es) || etv.reg == "null" {
+                            3
+                        } else if is_string_type_hint(&etag) || etag == "str" {
+                            1
+                        } else if etag == "double" {
+                            2
+                        } else {
+                            0
+                        };
+                        let ebits = self.coerce_to_raw_i64_bits(etv, ir, temp_counter);
+                        ir.push_str(&format!(
+                            "  call void @__omni_slice_append_typed(i8* {}, i64 {}, i64 {})\n",
+                            slice_res, ebits, ekind
+                        ));
                     }
+                    ir.push_str(&format!("  call void @__omni_c_return_ptr(i8* {})\n", slice_res));
+                    return TypedValue { reg: slice_res, ty: IrType::Ptr };
+                }
                 }
             }
         }
@@ -4525,11 +5657,255 @@ impl<'a> CodeGenerator<'a> {
             };
         }
 
-        // 1c. String constant literal (`"hello"` or `'world'`)
-        if (trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\''))
+        // 1c. Polyglot interpolated string (`f"..."`, `$"..."`, `` `...${...}...` ``)
+        if Self::parse_interpolated_string_parts(trimmed).is_some() {
+            let sptr = self.eval_str_ptr(trimmed, ir, scope_tree, string_constants, temp_counter);
+            ir.push_str(&format!("  call void @__omni_c_return_ptr(i8* {})\n", sptr));
+            return TypedValue { reg: sptr, ty: IrType::Ptr };
+        }
+
+        // 1d. Expression-position list comprehension or generator expression (`[expr for var in iter (if cond)?]` / `(expr for a, b in iter)`)
+        if (trimmed.starts_with('[') && trimmed.ends_with(']'))
+            || (trimmed.starts_with('(') && trimmed.ends_with(')'))
         {
-            let text = &trimmed[1..trimmed.len() - 1];
+            let comp_inner = trimmed[1..trimmed.len() - 1].trim();
+            if comp_inner.contains(" for ") && comp_inner.contains(" in ") {
+                if let Some((map_part, rest)) = comp_inner.split_once(" for ") {
+                    let map_expr = map_part.trim();
+                    let (var_part, rest_after_var) = rest.split_once(" in ").unwrap_or((rest, ""));
+                    let var_name = var_part.trim();
+                    let (iter_name, cond_opt) = if let Some((it, cd)) = rest_after_var.split_once(" if ") {
+                        (it.trim(), Some(cd.trim()))
+                    } else {
+                        (rest_after_var.trim(), None)
+                    };
+                    let resolved_comp_src: Option<(String, Option<String>)> =
+                        if let Some(src_binding) = scope_tree.resolve(iter_name).cloned() {
+                            let src_elem_tag = if is_string_type_hint(&src_binding.type_hint) {
+                                Some("str".to_string())
+                            } else {
+                                scope_tree.collection_elem_types.get(iter_name).cloned()
+                            };
+                            let src_ld = format!("%ecomp_src_ld_{}", *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!("  {} = load i8*, i8** {}\n", src_ld, src_binding.llvm_ptr));
+                            Some((src_ld, src_elem_tag))
+                        } else if Self::is_string_expr(iter_name, scope_tree) {
+                            let sp = self.eval_str_ptr(iter_name, ir, scope_tree, string_constants, temp_counter);
+                            Some((sp, Some("str".to_string())))
+                        } else {
+                            let (is_map, etag_opt) = Self::resolve_collection_target_info(iter_name, scope_tree);
+                            let stv = self.eval_typed(iter_name, ir, scope_tree, string_constants, temp_counter);
+                            if !is_map && (matches!(stv.ty, IrType::Ptr | IrType::I64) || scope_tree.module_globals.contains_key(iter_name)) {
+                                let sp = self.coerce_to_ptr(stv, ir, temp_counter);
+                                Some((sp, etag_opt))
+                            } else {
+                                None
+                            }
+                        };
+                    if let Some((src_ld, src_elem_tag)) = resolved_comp_src {
+                        let slice_res = format!("%ecomp_slice_{}", *temp_counter);
+                        let src_len = format!("%ecomp_len_{}", *temp_counter + 1);
+                        let comp_id = *temp_counter + 2;
+                        *temp_counter += 3;
+                        let mut iter_defs: Vec<&String> = scope_tree
+                            .method_defining_class
+                            .iter()
+                            .filter_map(|((_, m), dc)| if m == "__iter__" { Some(dc) } else { None })
+                            .collect();
+                        iter_defs.sort();
+                        let src_ld = if !iter_defs.is_empty() && !self.target_triple.starts_with("thumb") {
+                            let islot = format!("%ecomp_src_slot_{}", comp_id);
+                            let pk = format!("%ecomp_spk_{}", comp_id);
+                            let is_obj = format!("%ecomp_isobj_{}", comp_id);
+                            let lbl_obj = format!("ecomp_iter_obj_{}", comp_id);
+                            let lbl_done = format!("ecomp_iter_done_{}", comp_id);
+                            let eff_ld = format!("%ecomp_eff_src_{}", comp_id);
+                            ir.push_str(&format!(
+                                "  {} = alloca i8*\n  store i8* {}, i8** {}\n  {} = call i64 @__omni_ptr_kind(i8* {})\n  {} = icmp eq i64 {}, 5\n  br i1 {}, label %{}, label %{}\n\n{}:\n",
+                                islot, src_ld, islot, pk, src_ld, is_obj, pk, is_obj, lbl_obj, lbl_done, lbl_obj
+                            ));
+                            let itv = self.emit_method_dispatch(
+                                None,
+                                iter_defs[0],
+                                "__iter__",
+                                &src_ld,
+                                &[],
+                                true,
+                                ir,
+                                scope_tree,
+                                string_constants,
+                                temp_counter,
+                            );
+                            let ip = self.coerce_to_ptr(itv, ir, temp_counter);
+                            ir.push_str(&format!(
+                                "  store i8* {}, i8** {}\n  br label %{}\n\n{}:\n  {} = load i8*, i8** {}\n",
+                                ip, islot, lbl_done, lbl_done, eff_ld, islot
+                            ));
+                            eff_ld
+                        } else {
+                            src_ld
+                        };
+                        ir.push_str(&format!("  {} = call i8* @__omni_slice_create(i64 4)\n", slice_res));
+                        ir.push_str(&format!("  {} = call i64 @__omni_slice_len(i8* {})\n", src_len, src_ld));
+
+                        let cond_lbl = format!("ecomp_cond_{}", comp_id);
+                        let body_lbl = format!("ecomp_body_{}", comp_id);
+                        let append_lbl = format!("ecomp_append_{}", comp_id);
+                        let inc_lbl = format!("ecomp_inc_{}", comp_id);
+                        let exit_lbl = format!("ecomp_exit_{}", comp_id);
+
+                        let idx_ptr = format!("%ecomp_idx_{}", comp_id);
+                        ir.push_str(&format!("  {} = alloca i64\n", idx_ptr));
+                        ir.push_str(&format!("  store i64 0, i64* {}\n", idx_ptr));
+                        ir.push_str(&format!("  br label %{}\n\n", cond_lbl));
+
+                        ir.push_str(&format!("{}:\n", cond_lbl));
+                        let curr_idx = format!("%curr_ecomp_idx_{}", *temp_counter);
+                        let cmp = format!("%ecomp_cmp_{}", *temp_counter + 1);
+                        *temp_counter += 2;
+                        ir.push_str(&format!("  {} = load i64, i64* {}\n", curr_idx, idx_ptr));
+                        ir.push_str(&format!("  {} = icmp slt i64 {}, {}\n", cmp, curr_idx, src_len));
+                        ir.push_str(&format!("  br i1 {}, label %{}, label %{}\n\n", cmp, body_lbl, exit_lbl));
+
+                        ir.push_str(&format!("{}:\n", body_lbl));
+                        let elem_val = format!("%ecomp_elem_{}", *temp_counter);
+                        *temp_counter += 1;
+                        ir.push_str(&format!("  {} = call i64 @__omni_slice_get(i8* {}, i64 {})\n", elem_val, src_ld, curr_idx));
+
+                        let mut comp_scope = scope_tree.clone();
+                        comp_scope.enter_scope();
+                        let var_clean = var_name.trim().trim_start_matches('(').trim_end_matches(')').trim();
+                        if var_clean.contains(',') {
+                            let pair_p = format!("%ecomp_pair_{}", *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!("  {} = inttoptr i64 {} to i8*\n", pair_p, elem_val));
+                            for (vi, vraw) in var_clean.split(',').enumerate() {
+                                let vn = vraw.trim();
+                                if vn.is_empty() || vn == "_" {
+                                    continue;
+                                }
+                                let pv = format!("%ecomp_pv_{}_{}", vi, *temp_counter);
+                                let pslot = format!("%var_{}_{}", vn, *temp_counter);
+                                *temp_counter += 1;
+                                ir.push_str(&format!(
+                                    "  {} = call i64 @__omni_slice_get(i8* {}, i64 {})\n  {} = alloca i64\n  store i64 {}, i64* {}\n",
+                                    pv, pair_p, vi, pslot, pv, pslot
+                                ));
+                                comp_scope.insert(vn.to_string(), SymbolBinding {
+                                    name: vn.to_string(),
+                                    llvm_ptr: pslot,
+                                    type_hint: "i64".to_string(),
+                                    is_scoped: true,
+                                });
+                            }
+                        } else if src_elem_tag.as_deref() == Some("mixed") {
+                            let param_ptr = format!("%var_{}_{}", var_name, *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!("  {} = alloca i64\n", param_ptr));
+                            ir.push_str(&format!("  store i64 {}, i64* {}\n", elem_val, param_ptr));
+                            comp_scope.insert(var_name.to_string(), SymbolBinding {
+                                name: var_name.to_string(),
+                                llvm_ptr: param_ptr,
+                                type_hint: format!("i64 (omni_elem_ref:{}:{})", src_ld, curr_idx),
+                                is_scoped: true,
+                            });
+                        } else {
+                            let unpacked_src = Self::unpack_raw_elem_bits(elem_val, src_elem_tag.as_deref(), ir, temp_counter);
+                            match unpacked_src.ty {
+                                IrType::F64 => {
+                                    let param_ptr = format!("%var_flt_{}_{}", var_name, *temp_counter);
+                                    *temp_counter += 1;
+                                    ir.push_str(&format!("  {} = alloca double\n", param_ptr));
+                                    ir.push_str(&format!("  store double {}, double* {}\n", unpacked_src.reg, param_ptr));
+                                    comp_scope.insert(var_name.to_string(), SymbolBinding {
+                                        name: var_name.to_string(),
+                                        llvm_ptr: param_ptr,
+                                        type_hint: "double".to_string(),
+                                        is_scoped: true,
+                                    });
+                                }
+                                IrType::StructPtr(cls) => {
+                                    let param_ptr = format!("%var_sp_{}_{}", var_name, *temp_counter);
+                                    *temp_counter += 1;
+                                    ir.push_str(&format!("  {} = alloca %struct.{}*\n", param_ptr, cls));
+                                    ir.push_str(&format!("  store %struct.{}* {}, %struct.{}** {}\n", cls, unpacked_src.reg, cls, param_ptr));
+                                    comp_scope.insert(var_name.to_string(), SymbolBinding {
+                                        name: var_name.to_string(),
+                                        llvm_ptr: param_ptr,
+                                        type_hint: format!("%struct.{}*", cls),
+                                        is_scoped: true,
+                                    });
+                                }
+                                IrType::Ptr => {
+                                    let param_ptr = format!("%var_ptr_{}_{}", var_name, *temp_counter);
+                                    *temp_counter += 1;
+                                    ir.push_str(&format!("  {} = alloca i8*\n", param_ptr));
+                                    ir.push_str(&format!("  store i8* {}, i8** {}\n", unpacked_src.reg, param_ptr));
+                                    comp_scope.insert(var_name.to_string(), SymbolBinding {
+                                        name: var_name.to_string(),
+                                        llvm_ptr: param_ptr,
+                                        type_hint: "i8* (string)".to_string(),
+                                        is_scoped: true,
+                                    });
+                                }
+                                _ => {
+                                    let v64 = self.coerce_to_i64(unpacked_src, ir, temp_counter);
+                                    let param_ptr = format!("%var_{}_{}", var_name, *temp_counter);
+                                    *temp_counter += 1;
+                                    ir.push_str(&format!("  {} = alloca i64\n", param_ptr));
+                                    ir.push_str(&format!("  store i64 {}, i64* {}\n", v64, param_ptr));
+                                    comp_scope.insert(var_name.to_string(), SymbolBinding {
+                                        name: var_name.to_string(),
+                                        llvm_ptr: param_ptr,
+                                        type_hint: "i64".to_string(),
+                                        is_scoped: true,
+                                    });
+                                }
+                            }
+                        }
+
+                        if let Some(cond) = cond_opt {
+                            let cond_val = self.eval_cond(cond, ir, &comp_scope, string_constants, temp_counter);
+                            ir.push_str(&format!("  br i1 {}, label %{}, label %{}\n\n", cond_val, append_lbl, inc_lbl));
+                        } else {
+                            ir.push_str(&format!("  br label %{}\n\n", append_lbl));
+                        }
+
+                        ir.push_str(&format!("{}:\n", append_lbl));
+                        let mapped_tv = self.eval_typed(map_expr, ir, &comp_scope, string_constants, temp_counter);
+                        let is_null_res = is_null_literal(map_expr) || mapped_tv.reg == "null";
+                        let mtag = Self::infer_elem_tag_from_expr(map_expr, &mapped_tv.ty, &comp_scope);
+                        let mkind: i64 = if is_null_res {
+                            3
+                        } else if is_string_type_hint(&mtag) || mtag == "str" {
+                            1
+                        } else if mtag == "double" {
+                            2
+                        } else {
+                            0
+                        };
+                        let mapped_64 = self.coerce_to_raw_i64_bits(mapped_tv, ir, temp_counter);
+                        ir.push_str(&format!("  call void @__omni_slice_append_typed(i8* {}, i64 {}, i64 {})\n", slice_res, mapped_64, mkind));
+                        ir.push_str(&format!("  br label %{}\n\n", inc_lbl));
+
+                        ir.push_str(&format!("{}:\n", inc_lbl));
+                        let next_idx = format!("%next_ecomp_idx_{}", *temp_counter);
+                        *temp_counter += 1;
+                        ir.push_str(&format!("  {} = add i64 {}, 1\n", next_idx, curr_idx));
+                        ir.push_str(&format!("  store i64 {}, i64* {}\n", next_idx, idx_ptr));
+                        ir.push_str(&format!("  br label %{}\n\n", cond_lbl));
+
+                        ir.push_str(&format!("{}:\n", exit_lbl));
+                        ir.push_str(&format!("  call void @__omni_c_return_ptr(i8* {})\n", slice_res));
+                        return TypedValue { reg: slice_res, ty: IrType::Ptr };
+                    }
+                }
+            }
+        }
+
+        // 1c. String / raw / byte constant literal (`"hello"`, `'world'`, `r"..."`, `b"..."`)
+        if let Some(text) = Self::strip_str_literal_quotes(trimmed) {
             if let Some((const_name, len)) = Self::find_string_constant(string_constants, text) {
                 let str_ptr = format!("%str_lit_{}", *temp_counter);
                 *temp_counter += 1;
@@ -4539,6 +5915,33 @@ impl<'a> CodeGenerator<'a> {
                 ));
                 ir.push_str(&format!("  call void @__omni_c_return_ptr(i8* {})\n", str_ptr));
                 return TypedValue { reg: str_ptr, ty: IrType::Ptr };
+            }
+        }
+        // 1c-2. Implicit adjacent string literal concatenation (`r"a" r"b"`, `"hello " "world"`)
+        if let Some(parts) = Self::split_adjacent_str_literals(trimmed) {
+            let mut acc: Option<String> = None;
+            for piece_text in parts {
+                if let Some((const_name, len)) = Self::find_string_constant(string_constants, piece_text) {
+                    let p = format!("%adj_lit_{}", *temp_counter);
+                    *temp_counter += 1;
+                    ir.push_str(&format!(
+                        "  {} = getelementptr inbounds [{} x i8], [{} x i8]* {}, i64 0, i64 0\n",
+                        p, len, len, const_name
+                    ));
+                    acc = Some(match acc {
+                        None => p,
+                        Some(prev) => {
+                            let cat = format!("%adj_lcat_{}", *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!("  {} = call i8* @__omni_str_concat(i8* {}, i8* {})\n", cat, prev, p));
+                            cat
+                        }
+                    });
+                }
+            }
+            if let Some(res) = acc {
+                ir.push_str(&format!("  call void @__omni_c_return_ptr(i8* {})\n", res));
+                return TypedValue { reg: res, ty: IrType::Ptr };
             }
         }
 
@@ -4706,9 +6109,66 @@ impl<'a> CodeGenerator<'a> {
                         };
                         return self.eval_typed(&piped_call, ir, &sub_scope, string_constants, temp_counter);
                     }
+                    if matches!(op.as_str(), "||" | "or" | "&&" | "and") {
+                        // Value-preserving short-circuit `a or b` / `a and b` (Python/JS/Ruby/Lua semantics):
+                        // `a or b` yields `a` if truthy else `b`; `a and b` yields `a` if falsy else `b`.
+                        let is_or = op == "||" || op == "or";
+                        let sc_id = *temp_counter;
+                        *temp_counter += 1;
+                        let ltv = self.eval_typed(left, ir, scope_tree, string_constants, temp_counter);
+                        let l_is_null = ltv.reg == "null";
+                        let l_is_ptr = matches!(ltv.ty, IrType::Ptr) && !l_is_null;
+                        let l_bits = if l_is_null {
+                            OMNI_NULL_SENTINEL.to_string()
+                        } else {
+                            self.coerce_to_raw_i64_bits(ltv, ir, temp_counter)
+                        };
+                        let l_ti = format!("%scv_ti_{}", sc_id);
+                        let l_truthy = format!("%scv_tr_{}", sc_id);
+                        ir.push_str(&format!(
+                            "  {} = call i64 @__omni_is_truthy(i64 {})\n  {} = icmp ne i64 {}, 0\n",
+                            l_ti, l_bits, l_truthy, l_ti
+                        ));
+                        let lbl_short = format!("scv_short_{}", sc_id);
+                        let lbl_rhs = format!("scv_rhs_{}", sc_id);
+                        let lbl_done = format!("scv_done_{}", sc_id);
+                        let lbl_merge = format!("scv_merge_{}", sc_id);
+                        if is_or {
+                            ir.push_str(&format!(
+                                "  br i1 {}, label %{}, label %{}\n\n{}:\n  br label %{}\n\n{}:\n",
+                                l_truthy, lbl_short, lbl_rhs, lbl_short, lbl_merge, lbl_rhs
+                            ));
+                        } else {
+                            ir.push_str(&format!(
+                                "  br i1 {}, label %{}, label %{}\n\n{}:\n  br label %{}\n\n{}:\n",
+                                l_truthy, lbl_rhs, lbl_short, lbl_short, lbl_merge, lbl_rhs
+                            ));
+                        }
+                        let rtv = self.eval_typed(right, ir, scope_tree, string_constants, temp_counter);
+                        let r_is_null = rtv.reg == "null";
+                        let r_is_ptr = matches!(rtv.ty, IrType::Ptr) && !r_is_null;
+                        let r_bits = if r_is_null {
+                            OMNI_NULL_SENTINEL.to_string()
+                        } else {
+                            self.coerce_to_raw_i64_bits(rtv, ir, temp_counter)
+                        };
+                        let res64 = format!("%scv_res_{}", *temp_counter);
+                        *temp_counter += 1;
+                        ir.push_str(&format!(
+                            "  br label %{}\n\n{}:\n  br label %{}\n\n{}:\n  {} = phi i64 [ {}, %{} ], [ {}, %{} ]\n",
+                            lbl_done, lbl_done, lbl_merge, lbl_merge, res64, l_bits, lbl_short, r_bits, lbl_done
+                        ));
+                        if l_is_ptr && r_is_ptr {
+                            let rp = format!("%scv_ptr_{}", *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!("  {} = inttoptr i64 {} to i8*\n", rp, res64));
+                            return TypedValue { reg: rp, ty: IrType::Ptr };
+                        }
+                        return TypedValue { reg: res64, ty: IrType::I64 };
+                    }
                     if matches!(
                         op.as_str(),
-                        "||" | "or" | "&&" | "and" | "==" | "!=" | "===" | "!==" | "~=" | "<" | "<=" | ">" | ">=" | "is" | "is not" | "in" | "not in"
+                        "==" | "!=" | "===" | "!==" | "~=" | "<" | "<=" | ">" | ">=" | "is" | "is not" | "in" | "not in"
                     ) {
                         let c_reg = self.eval_cond(trimmed, ir, scope_tree, string_constants, temp_counter);
                         let z_reg = format!("%bool_i64_{}", *temp_counter);
@@ -4772,8 +6232,144 @@ impl<'a> CodeGenerator<'a> {
                         return TypedValue { reg: res_var, ty: IrType::F64 };
                     }
 
-                    let left_val = self.coerce_to_i64(ltv, ir, temp_counter);
+                    let l_is_ptr = ltv.ty == IrType::Ptr;
+                    let r_is_ptr = rtv.ty == IrType::Ptr;
+                    if op == "%" && (ltv.ty == IrType::Ptr || Self::is_string_expr(&left, scope_tree)) {
+                let fmt_p = self.coerce_to_ptr(ltv, ir, temp_counter);
+                let rhs_bits = self.coerce_to_raw_i64_bits(rtv, ir, temp_counter);
+                let res_p = format!("%str_pfmt_{}", *temp_counter);
+                *temp_counter += 1;
+                ir.push_str(&format!(
+                    "  {} = call i8* @__omni_str_percent_fmt(i8* {}, i64 {})\n",
+                    res_p, fmt_p, rhs_bits
+                ));
+                ir.push_str(&format!("  call void @__omni_c_return_ptr(i8* {})\n", res_p));
+                return TypedValue { reg: res_p, ty: IrType::Ptr };
+            }
+
+            if op == "|" && (ltv.ty == IrType::Ptr || rtv.ty == IrType::Ptr) {
+                let lp = self.coerce_to_ptr(ltv, ir, temp_counter);
+                let rp = self.coerce_to_ptr(rtv, ir, temp_counter);
+                let res_u = format!("%set_union_{}", *temp_counter);
+                *temp_counter += 1;
+                ir.push_str(&format!(
+                    "  {} = call i8* @__omni_slice_concat(i8* {}, i8* {})\n",
+                    res_u, lp, rp
+                ));
+                ir.push_str(&format!("  call void @__omni_c_return_ptr(i8* {})\n", res_u));
+                return TypedValue { reg: res_u, ty: IrType::Ptr };
+            }
+
+            let left_val = self.coerce_to_i64(ltv, ir, temp_counter);
                     let right_val = self.coerce_to_i64(rtv, ir, temp_counter);
+
+                    // Universal polymorphic `+`: when neither side is a compile-time integer literal
+                    // (or either side is a pointer), dispatch runtime slice concat (`kind==1`) and
+                    // string concat (`kind==6`) while falling back to 64-bit integer `add`.
+                    if op == "+"
+                        && (l_is_ptr
+                            || r_is_ptr
+                            || (parse_polyglot_i64(left).is_none() && parse_polyglot_i64(right).is_none()))
+                    {
+                        let pid = *temp_counter;
+                        *temp_counter += 1;
+                        let lp = format!("%padd_lp_{}", pid);
+                        let rp = format!("%padd_rp_{}", pid);
+                        let lk = format!("%padd_lk_{}", pid);
+                        let rk = format!("%padd_rk_{}", pid);
+                        let is_sl_l = format!("%padd_sll_{}", pid);
+                        let is_sl_r = format!("%padd_slr_{}", pid);
+                        let both_sl = format!("%padd_bsl_{}", pid);
+                        let is_st_l = format!("%padd_stl_{}", pid);
+                        let is_st_r = format!("%padd_str_{}", pid);
+                        let both_st = format!("%padd_bst_{}", pid);
+                        let res_slot = format!("%padd_res_p_{}", pid);
+                        let idx_slot = format!("%padd_idx_p_{}", pid);
+                        let out_sl = format!("%padd_out_sl_{}", pid);
+                        let lbl_sl = format!("padd_sl_{}", pid);
+                        let lbl_sl_l1 = format!("padd_sl_l1_{}", pid);
+                        let lbl_sl_b1 = format!("padd_sl_b1_{}", pid);
+                        let lbl_sl_l2_init = format!("padd_sl_l2_init_{}", pid);
+                        let lbl_sl_l2 = format!("padd_sl_l2_{}", pid);
+                        let lbl_sl_b2 = format!("padd_sl_b2_{}", pid);
+                        let lbl_sl_end = format!("padd_sl_end_{}", pid);
+                        let lbl_chk_st = format!("padd_chk_st_{}", pid);
+                        let lbl_st = format!("padd_st_{}", pid);
+                        let lbl_int = format!("padd_int_{}", pid);
+                        let lbl_done = format!("padd_done_{}", pid);
+                        ir.push_str(&format!("  {} = alloca i64\n", res_slot));
+                        ir.push_str(&format!("  {} = alloca i64\n", idx_slot));
+                        ir.push_str(&format!("  {} = inttoptr i64 {} to i8*\n", lp, left_val));
+                        ir.push_str(&format!("  {} = inttoptr i64 {} to i8*\n", rp, right_val));
+                        ir.push_str(&format!("  {} = call i64 @__omni_ptr_kind(i8* {})\n", lk, lp));
+                        ir.push_str(&format!("  {} = call i64 @__omni_ptr_kind(i8* {})\n", rk, rp));
+                        ir.push_str(&format!("  {} = icmp eq i64 {}, 1\n", is_sl_l, lk));
+                        ir.push_str(&format!("  {} = icmp eq i64 {}, 1\n", is_sl_r, rk));
+                        ir.push_str(&format!("  {} = and i1 {}, {}\n", both_sl, is_sl_l, is_sl_r));
+                        ir.push_str(&format!("  br i1 {}, label %{}, label %{}\n\n", both_sl, lbl_sl, lbl_chk_st));
+
+                        // Slice + Slice concatenation
+                        ir.push_str(&format!("{}:\n", lbl_sl));
+                        ir.push_str(&format!("  %padd_ll_{} = call i64 @__omni_slice_len(i8* {})\n", pid, lp));
+                        ir.push_str(&format!("  %padd_rl_{} = call i64 @__omni_slice_len(i8* {})\n", pid, rp));
+                        ir.push_str(&format!("  %padd_tl_{} = add i64 %padd_ll_{}, %padd_rl_{}\n", pid, pid, pid));
+                        ir.push_str(&format!("  %padd_cap_{} = add i64 %padd_tl_{}, 4\n", pid, pid));
+                        ir.push_str(&format!("  {} = call i8* @__omni_slice_create(i64 %padd_cap_{})\n", out_sl, pid));
+                        ir.push_str(&format!("  store i64 0, i64* {}\n", idx_slot));
+                        ir.push_str(&format!("  br label %{}\n\n", lbl_sl_l1));
+                        ir.push_str(&format!("{}:\n", lbl_sl_l1));
+                        ir.push_str(&format!("  %padd_i1_{} = load i64, i64* {}\n", pid, idx_slot));
+                        ir.push_str(&format!("  %padd_c1_{} = icmp slt i64 %padd_i1_{}, %padd_ll_{}\n", pid, pid, pid));
+                        ir.push_str(&format!("  br i1 %padd_c1_{}, label %{}, label %{}\n\n", pid, lbl_sl_b1, lbl_sl_l2_init));
+                        ir.push_str(&format!("{}:\n", lbl_sl_b1));
+                        ir.push_str(&format!("  %padd_e1_{} = call i64 @__omni_slice_get(i8* {}, i64 %padd_i1_{})\n", pid, lp, pid));
+                        ir.push_str(&format!("  call void @__omni_slice_append(i8* {}, i64 %padd_e1_{})\n", out_sl, pid));
+                        ir.push_str(&format!("  %padd_n1_{} = add i64 %padd_i1_{}, 1\n", pid, pid));
+                        ir.push_str(&format!("  store i64 %padd_n1_{}, i64* {}\n", pid, idx_slot));
+                        ir.push_str(&format!("  br label %{}\n\n", lbl_sl_l1));
+                        ir.push_str(&format!("{}:\n", lbl_sl_l2_init));
+                        ir.push_str(&format!("  store i64 0, i64* {}\n", idx_slot));
+                        ir.push_str(&format!("  br label %{}\n\n", lbl_sl_l2));
+                        ir.push_str(&format!("{}:\n", lbl_sl_l2));
+                        ir.push_str(&format!("  %padd_i2_{} = load i64, i64* {}\n", pid, idx_slot));
+                        ir.push_str(&format!("  %padd_c2_{} = icmp slt i64 %padd_i2_{}, %padd_rl_{}\n", pid, pid, pid));
+                        ir.push_str(&format!("  br i1 %padd_c2_{}, label %{}, label %{}\n\n", pid, lbl_sl_b2, lbl_sl_end));
+                        ir.push_str(&format!("{}:\n", lbl_sl_b2));
+                        ir.push_str(&format!("  %padd_e2_{} = call i64 @__omni_slice_get(i8* {}, i64 %padd_i2_{})\n", pid, rp, pid));
+                        ir.push_str(&format!("  call void @__omni_slice_append(i8* {}, i64 %padd_e2_{})\n", out_sl, pid));
+                        ir.push_str(&format!("  %padd_n2_{} = add i64 %padd_i2_{}, 1\n", pid, pid));
+                        ir.push_str(&format!("  store i64 %padd_n2_{}, i64* {}\n", pid, idx_slot));
+                        ir.push_str(&format!("  br label %{}\n\n", lbl_sl_l2));
+                        ir.push_str(&format!("{}:\n", lbl_sl_end));
+                        ir.push_str(&format!("  call void @__omni_c_return_ptr(i8* {})\n", out_sl));
+                        ir.push_str(&format!("  %padd_sl64_{} = ptrtoint i8* {} to i64\n", pid, out_sl));
+                        ir.push_str(&format!("  store i64 %padd_sl64_{}, i64* {}\n", pid, res_slot));
+                        ir.push_str(&format!("  br label %{}\n\n", lbl_done));
+
+                        // String + String concatenation
+                        ir.push_str(&format!("{}:\n", lbl_chk_st));
+                        ir.push_str(&format!("  {} = icmp eq i64 {}, 6\n", is_st_l, lk));
+                        ir.push_str(&format!("  {} = icmp eq i64 {}, 6\n", is_st_r, rk));
+                        ir.push_str(&format!("  {} = and i1 {}, {}\n", both_st, is_st_l, is_st_r));
+                        ir.push_str(&format!("  br i1 {}, label %{}, label %{}\n\n", both_st, lbl_st, lbl_int));
+                        ir.push_str(&format!("{}:\n", lbl_st));
+                        ir.push_str(&format!("  %padd_sc_{} = call i8* @__omni_str_concat(i8* {}, i8* {})\n", pid, lp, rp));
+                        ir.push_str(&format!("  call void @__omni_c_return_ptr(i8* %padd_sc_{})\n", pid));
+                        ir.push_str(&format!("  %padd_st64_{} = ptrtoint i8* %padd_sc_{} to i64\n", pid, pid));
+                        ir.push_str(&format!("  store i64 %padd_st64_{}, i64* {}\n", pid, res_slot));
+                        ir.push_str(&format!("  br label %{}\n\n", lbl_done));
+
+                        // Integer + Integer fallback
+                        ir.push_str(&format!("{}:\n", lbl_int));
+                        ir.push_str(&format!("  %padd_iv_{} = add i64 {}, {}\n", pid, left_val, right_val));
+                        ir.push_str(&format!("  store i64 %padd_iv_{}, i64* {}\n", pid, res_slot));
+                        ir.push_str(&format!("  br label %{}\n\n", lbl_done));
+
+                        ir.push_str(&format!("{}:\n", lbl_done));
+                        let final_v = format!("%padd_out_{}", pid);
+                        ir.push_str(&format!("  {} = load i64, i64* {}\n", final_v, res_slot));
+                        return TypedValue { reg: final_v, ty: IrType::I64 };
+                    }
 
                     let res_var = format!("%t_{}", *temp_counter);
                     *temp_counter += 1;
@@ -4897,6 +6493,12 @@ impl<'a> CodeGenerator<'a> {
                         _ => {}
                     }
                 }
+                ExprAst::ListComp => {
+                    let sub = ast.slice(trimmed).trim();
+                    if sub != trimmed {
+                        return self.eval_typed(sub, ir, scope_tree, string_constants, temp_counter);
+                    }
+                }
                 ExprAst::ListLit(elems) => {
                     let cap = elems.len().max(4);
                     let slice_res = format!("%rval_slice_{}", *temp_counter);
@@ -4905,8 +6507,18 @@ impl<'a> CodeGenerator<'a> {
                     for elem in &elems {
                         let es = elem.slice(trimmed);
                         let etv = self.eval_typed(es, ir, scope_tree, string_constants, temp_counter);
+                        let etag = Self::infer_elem_tag_from_expr(es, &etv.ty, scope_tree);
+                        let ekind: i64 = if is_null_literal(es) || etv.reg == "null" {
+                            3
+                        } else if is_string_type_hint(&etag) || etag == "str" {
+                            1
+                        } else if etag == "double" {
+                            2
+                        } else {
+                            0
+                        };
                         let ebits = self.coerce_to_raw_i64_bits(etv, ir, temp_counter);
-                        ir.push_str(&format!("  call void @__omni_slice_append(i8* {}, i64 {})\n", slice_res, ebits));
+                        ir.push_str(&format!("  call void @__omni_slice_append_typed(i8* {}, i64 {}, i64 {})\n", slice_res, ebits, ekind));
                     }
                     ir.push_str(&format!("  call void @__omni_c_return_ptr(i8* {})\n", slice_res));
                     return TypedValue { reg: slice_res, ty: IrType::Ptr };
@@ -4967,7 +6579,7 @@ impl<'a> CodeGenerator<'a> {
                         }
                     } else {
                         let t_tv = self.eval_typed(target_s, ir, scope_tree, string_constants, temp_counter);
-                        if t_tv.ty == IrType::Ptr || matches!(t_tv.ty, IrType::StructPtr(_)) {
+                        if matches!(t_tv.ty, IrType::Ptr | IrType::StructPtr(_) | IrType::I64) {
                             Some(self.coerce_to_ptr(t_tv, ir, temp_counter))
                         } else {
                             None
@@ -5021,6 +6633,54 @@ impl<'a> CodeGenerator<'a> {
                             let eff_tag = per_key_tag.as_deref().or(elem_tag.as_deref());
                             return Self::unpack_raw_elem_bits(val_res, eff_tag, ir, temp_counter);
                         } else {
+                            let mut getitem_defs: Vec<&String> = scope_tree
+                                .method_defining_class
+                                .iter()
+                                .filter_map(|((_, m), dc)| if m == "__getitem__" { Some(dc) } else { None })
+                                .collect();
+                            getitem_defs.sort();
+                            if !getitem_defs.is_empty() && !self.target_triple.starts_with("thumb") {
+                                let gi_id = *temp_counter;
+                                *temp_counter += 1;
+                                let rslot = format!("%idx_res_slot_{}", gi_id);
+                                let pk = format!("%idx_pk_{}", gi_id);
+                                let is_obj = format!("%idx_isobj_{}", gi_id);
+                                let lbl_obj = format!("idx_obj_{}", gi_id);
+                                let lbl_sl = format!("idx_sl_{}", gi_id);
+                                let lbl_done = format!("idx_done_{}", gi_id);
+                                ir.push_str(&format!(
+                                    "  {} = alloca i64\n  store i64 0, i64* {}\n  {} = call i64 @__omni_ptr_kind(i8* {})\n  {} = icmp eq i64 {}, 5\n  br i1 {}, label %{}, label %{}\n\n{}:\n",
+                                    rslot, rslot, pk, loaded, is_obj, pk, is_obj, lbl_obj, lbl_sl, lbl_obj
+                                ));
+                                let obj_tv = self.emit_method_dispatch(
+                                    None,
+                                    getitem_defs[0],
+                                    "__getitem__",
+                                    &loaded,
+                                    &[idx_expr.to_string()],
+                                    true,
+                                    ir,
+                                    scope_tree,
+                                    string_constants,
+                                    temp_counter,
+                                );
+                                let obj_bits = self.coerce_to_raw_i64_bits(obj_tv, ir, temp_counter);
+                                ir.push_str(&format!(
+                                    "  store i64 {}, i64* {}\n  br label %{}\n\n{}:\n",
+                                    obj_bits, rslot, lbl_done, lbl_sl
+                                ));
+                                let idx_tv = self.eval_typed(idx_expr, ir, scope_tree, string_constants, temp_counter);
+                                let idx_64 = self.coerce_to_i64(idx_tv, ir, temp_counter);
+                                let sl_val = format!("%slice_get_{}", *temp_counter);
+                                *temp_counter += 1;
+                                ir.push_str(&format!(
+                                    "  {} = call i64 @__omni_slice_get(i8* {}, i64 {})\n  store i64 {}, i64* {}\n  br label %{}\n\n{}:\n",
+                                    sl_val, loaded, idx_64, sl_val, rslot, lbl_done, lbl_done
+                                ));
+                                let val_res = format!("%idx_out_{}", gi_id);
+                                ir.push_str(&format!("  {} = load i64, i64* {}\n", val_res, rslot));
+                                return Self::unpack_raw_elem_bits(val_res, elem_tag.as_deref(), ir, temp_counter);
+                            }
                             let idx_tv = self.eval_typed(idx_expr, ir, scope_tree, string_constants, temp_counter);
                             let idx_64 = self.coerce_to_i64(idx_tv, ir, temp_counter);
                             let val_res = format!("%slice_get_{}", *temp_counter);
@@ -5104,6 +6764,13 @@ impl<'a> CodeGenerator<'a> {
                     if let ExprAst::Member { ref target, ref field } = callee.node {
                         if !matches!(target.node, ExprAst::Ident(_)) {
                             let target_s = target.slice(trimmed);
+                            let is_mod_qualified_class = !target_s.contains('(')
+                                && target_s
+                                    .rsplit('.')
+                                    .next()
+                                    .map(|leaf| scope_tree.class_fields.contains_key(leaf.trim()))
+                                    .unwrap_or(false);
+                            if !is_mod_qualified_class {
                             let target_tv = self.eval_typed(target_s, ir, scope_tree, string_constants, temp_counter);
                             if let IrType::StructPtr(cls_name) = target_tv.ty {
                                 let def_cls = scope_tree.resolve_defining_class(&cls_name, field);
@@ -5134,6 +6801,7 @@ impl<'a> CodeGenerator<'a> {
                                     .cloned()
                                     .or_else(|| scope_tree.infer_structural_method_return_type(&def_cls, field, args.len()));
                                 return Self::apply_return_ir_type(ret_reg, mret.as_ref(), ir, temp_counter);
+                            }
                             }
                         }
                     }
@@ -5391,6 +7059,191 @@ impl<'a> CodeGenerator<'a> {
                 let obj_is_slice = obj_hint.contains("omni_slice");
                 let obj_is_float = is_float_type_hint(&obj_hint) || parse_polyglot_f64(obj_s).is_some();
                 let obj_cls = obj_hint.strip_prefix("%struct.").map(|s| s.trim_end_matches('*'));
+
+                // Helper: checks if `cls` equals or transitively inherits from `target` (matching bare or module-qualified base names)
+                let inherits_from = |cls: &str, target: &str| -> bool {
+                    let target_tail = target.rsplit(&['.', ':'][..]).next().unwrap_or(target);
+                    if cls == target || cls == target_tail {
+                        return true;
+                    }
+                    let mut stack = vec![cls.to_string()];
+                    let mut visited = HashSet::new();
+                    while let Some(cur) = stack.pop() {
+                        if !visited.insert(cur.clone()) {
+                            continue;
+                        }
+                        if let Some(bases) = scope_tree.class_bases.get(&cur) {
+                            for b in bases {
+                                let bt = b.trim();
+                                let b_tail = bt.rsplit(&['.', ':'][..]).next().unwrap_or(bt);
+                                if bt == target || b_tail == target_tail {
+                                    return true;
+                                }
+                                stack.push(b_tail.to_string());
+                            }
+                        }
+                    }
+                    false
+                };
+
+                // If `obj` is an untyped `i64` / `i8*` / struct slot, emit a true runtime check via
+                // `@__omni_ptr_kind` + `@__omni_obj_get_type` so carved polyglot functions work dynamically.
+                let needs_runtime = obj_hint == "i64" || obj_hint.starts_with("i8*") || obj_cls.is_some() || obj_hint.is_empty();
+                if needs_runtime && !obj_is_float {
+                    let obj_ptr = if let Some(b) = scope_tree.resolve(obj_s).filter(|b| b.type_hint.starts_with("i8*")) {
+                        let ld = format!("%isinst_p_{}", *temp_counter);
+                        *temp_counter += 1;
+                        ir.push_str(&format!("  {} = load i8*, i8** {}\n", ld, b.llvm_ptr));
+                        ld
+                    } else if let Some(b) = scope_tree.resolve(obj_s).filter(|b| b.type_hint.starts_with("%struct.")) {
+                        let c = b.type_hint.trim_start_matches("%struct.").trim_end_matches('*');
+                        let ld = format!("%isinst_sp_{}", *temp_counter);
+                        let bc = format!("%isinst_bc_{}", *temp_counter);
+                        *temp_counter += 2;
+                        ir.push_str(&format!(
+                            "  {} = load %struct.{}*, %struct.{}** {}\n  {} = bitcast %struct.{}* {} to i8*\n",
+                            ld, c, c, b.llvm_ptr, bc, c, ld
+                        ));
+                        bc
+                    } else {
+                        let tv = self.eval_typed(obj_s, ir, scope_tree, string_constants, temp_counter);
+                        self.coerce_to_ptr(tv, ir, temp_counter)
+                    };
+
+                    let mut cond_regs: Vec<String> = Vec::new();
+                    let mut pkind_reg: Option<String> = None;
+                    let mut otid_reg: Option<String> = None;
+
+                    for raw_t in ty_s.split(',') {
+                        let tc = raw_t.trim();
+                        if tc.is_empty() { continue; }
+                        match tc {
+                            "dict" | "map" | "Map" | "Mapping" | "MutableMapping" => {
+                                let pk = pkind_reg.get_or_insert_with(|| {
+                                    let r = format!("%isinst_pk_{}", *temp_counter);
+                                    *temp_counter += 1;
+                                    ir.push_str(&format!("  {} = call i64 @__omni_ptr_kind(i8* {})\n", r, obj_ptr));
+                                    r
+                                }).clone();
+                                let c = format!("%isinst_c_{}", *temp_counter);
+                                *temp_counter += 1;
+                                ir.push_str(&format!("  {} = icmp eq i64 {}, 2\n", c, pk));
+                                cond_regs.push(c);
+                                // Also match user/library classes inheriting from Mapping/MutableMapping (e.g., CaseInsensitiveDict)
+                                let mut map_tids: Vec<u64> = scope_tree
+                                    .class_type_ids
+                                    .iter()
+                                    .filter(|(cname, _)| inherits_from(cname, "Mapping") || inherits_from(cname, tc))
+                                    .map(|(_, &tid)| tid)
+                                    .collect();
+                                map_tids.sort();
+                                map_tids.dedup();
+                                if !map_tids.is_empty() {
+                                    let tid_r = otid_reg.get_or_insert_with(|| {
+                                        let r = format!("%isinst_tid_{}", *temp_counter);
+                                        *temp_counter += 1;
+                                        ir.push_str(&format!("  {} = call i64 @__omni_obj_get_type(i8* {})\n", r, obj_ptr));
+                                        r
+                                    }).clone();
+                                    for tid in map_tids {
+                                        let tc_reg = format!("%isinst_mt_{}", *temp_counter);
+                                        *temp_counter += 1;
+                                        ir.push_str(&format!("  {} = icmp eq i64 {}, {}\n", tc_reg, tid_r, tid));
+                                        cond_regs.push(tc_reg);
+                                    }
+                                }
+                            }
+                            "list" | "tuple" | "slice" | "Array" | "Sequence" => {
+                                let pk = pkind_reg.get_or_insert_with(|| {
+                                    let r = format!("%isinst_pk_{}", *temp_counter);
+                                    *temp_counter += 1;
+                                    ir.push_str(&format!("  {} = call i64 @__omni_ptr_kind(i8* {})\n", r, obj_ptr));
+                                    r
+                                }).clone();
+                                let c = format!("%isinst_c_{}", *temp_counter);
+                                *temp_counter += 1;
+                                ir.push_str(&format!("  {} = icmp eq i64 {}, 1\n", c, pk));
+                                cond_regs.push(c);
+                            }
+                            "Callable" | "function" | "Function" => {
+                                let pk = pkind_reg.get_or_insert_with(|| {
+                                    let r = format!("%isinst_pk_{}", *temp_counter);
+                                    *temp_counter += 1;
+                                    ir.push_str(&format!("  {} = call i64 @__omni_ptr_kind(i8* {})\n", r, obj_ptr));
+                                    r
+                                }).clone();
+                                let c = format!("%isinst_c_{}", *temp_counter);
+                                *temp_counter += 1;
+                                ir.push_str(&format!("  {} = icmp eq i64 {}, 4\n", c, pk));
+                                cond_regs.push(c);
+                            }
+                            "str" | "string" | "String" | "bytes" | "basestring" => {
+                                let pk = pkind_reg.get_or_insert_with(|| {
+                                    let r = format!("%isinst_pk_{}", *temp_counter);
+                                    *temp_counter += 1;
+                                    ir.push_str(&format!("  {} = call i64 @__omni_ptr_kind(i8* {})\n", r, obj_ptr));
+                                    r
+                                }).clone();
+                                let c = format!("%isinst_c_{}", *temp_counter);
+                                *temp_counter += 1;
+                                ir.push_str(&format!("  {} = icmp eq i64 {}, 6\n", c, pk));
+                                cond_regs.push(c);
+                            }
+                            "int" | "i64" | "i32" | "bool" => {
+                                let pk = pkind_reg.get_or_insert_with(|| {
+                                    let r = format!("%isinst_pk_{}", *temp_counter);
+                                    *temp_counter += 1;
+                                    ir.push_str(&format!("  {} = call i64 @__omni_ptr_kind(i8* {})\n", r, obj_ptr));
+                                    r
+                                }).clone();
+                                let c = format!("%isinst_c_{}", *temp_counter);
+                                *temp_counter += 1;
+                                ir.push_str(&format!("  {} = icmp eq i64 {}, 0\n", c, pk));
+                                cond_regs.push(c);
+                            }
+                            "float" | "double" | "f64" | "f32" => {}
+                            other => {
+                                let mut matching_tids: Vec<u64> = scope_tree
+                                    .class_type_ids
+                                    .iter()
+                                    .filter(|(cname, _)| inherits_from(cname, other))
+                                    .map(|(_, &tid)| tid)
+                                    .collect();
+                                matching_tids.sort_unstable();
+                                if !matching_tids.is_empty() {
+                                    let ot = otid_reg.get_or_insert_with(|| {
+                                        let r = format!("%isinst_tid_{}", *temp_counter);
+                                        *temp_counter += 1;
+                                        ir.push_str(&format!("  {} = call i64 @__omni_obj_get_type(i8* {})\n", r, obj_ptr));
+                                        r
+                                    }).clone();
+                                    for tid in matching_tids {
+                                        let c = format!("%isinst_c_{}", *temp_counter);
+                                        *temp_counter += 1;
+                                        ir.push_str(&format!("  {} = icmp eq i64 {}, {}\n", c, ot, tid));
+                                        cond_regs.push(c);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if cond_regs.is_empty() {
+                        return TypedValue { reg: "0".to_string(), ty: IrType::I64 };
+                    }
+                    let mut acc = cond_regs[0].clone();
+                    for c in &cond_regs[1..] {
+                        let nxt = format!("%isinst_or_{}", *temp_counter);
+                        *temp_counter += 1;
+                        ir.push_str(&format!("  {} = or i1 {}, {}\n", nxt, acc, c));
+                        acc = nxt;
+                    }
+                    let res64 = format!("%isinst_res_{}", *temp_counter);
+                    *temp_counter += 1;
+                    ir.push_str(&format!("  {} = zext i1 {} to i64\n", res64, acc));
+                    return TypedValue { reg: res64, ty: IrType::I64 };
+                }
+
                 let matched = ty_s.split(',').any(|t| {
                     let tc = t.trim();
                     match tc {
@@ -5399,7 +7252,7 @@ impl<'a> CodeGenerator<'a> {
                         "str" | "string" | "String" | "bytes" => obj_is_str && !obj_is_map && !obj_is_slice,
                         "float" | "double" | "f64" | "f32" => obj_is_float,
                         "int" | "i64" | "i32" | "bool" => !obj_is_str && !obj_is_map && !obj_is_slice && !obj_is_float && obj_cls.is_none(),
-                        other => obj_cls == Some(other),
+                        other => obj_cls.map(|c| inherits_from(c, other)).unwrap_or(false),
                     }
                 });
                 return TypedValue { reg: if matched { "1" } else { "0" }.to_string(), ty: IrType::I64 };
@@ -5505,21 +7358,52 @@ impl<'a> CodeGenerator<'a> {
             }
         }
 
-        // Polyglot integer conversions: Rust `i64::from(x)` / Go `int64(x)` / Python `int(x)`
+        // Polyglot integer conversions: Rust `i64::from(x)` / Go `int64(x)` / Python `int(x[, base])`
         for num_prefix in INT_CAST_PREFIXES {
             if trimmed.starts_with(num_prefix) && trimmed.ends_with(')') {
                 let fn_ident = num_prefix.trim_end_matches('(');
                 if !scope_tree.known_functions.contains(fn_ident) {
                     let inner = trimmed[num_prefix.len()..trimmed.len() - 1].trim();
-                    if Self::is_string_expr(inner, scope_tree) {
-                        let sptr = self.eval_str_ptr(inner, ir, scope_tree, string_constants, temp_counter);
-                        let ireg = format!("%str_to_i64_{}", *temp_counter);
-                        *temp_counter += 1;
-                        ir.push_str(&format!("  {} = call i64 @__omni_c_str_to_i64(i8* {})\n", ireg, sptr));
+                    let args = omni_parser::OmniParser::split_respecting_quotes(inner, ',');
+                    let first_arg = args.first().map(|s| s.trim()).unwrap_or(inner);
+                    if self.target_triple.starts_with("thumb") {
+                        if Self::is_string_expr(first_arg, scope_tree) {
+                            let sptr = self.eval_str_ptr(first_arg, ir, scope_tree, string_constants, temp_counter);
+                            let ireg = format!("%str_to_i64_{}", *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!("  {} = call i64 @__omni_c_str_to_i64(i8* {})\n", ireg, sptr));
+                            return TypedValue { reg: ireg, ty: IrType::I64 };
+                        }
+                        let inner_tv = self.eval_typed(first_arg, ir, scope_tree, string_constants, temp_counter);
+                        let ireg = self.coerce_to_i64(inner_tv, ir, temp_counter);
                         return TypedValue { reg: ireg, ty: IrType::I64 };
                     }
-                    let inner_tv = self.eval_typed(inner, ir, scope_tree, string_constants, temp_counter);
-                    let ireg = self.coerce_to_i64(inner_tv, ir, temp_counter);
+                    let base_reg = if args.len() >= 2 {
+                        let btv = self.eval_typed(Self::strip_kwarg_prefix(&args[1]).trim(), ir, scope_tree, string_constants, temp_counter);
+                        self.coerce_to_i64(btv, ir, temp_counter)
+                    } else {
+                        "10".to_string()
+                    };
+                    if Self::is_string_expr(first_arg, scope_tree) {
+                        let sptr = self.eval_str_ptr(first_arg, ir, scope_tree, string_constants, temp_counter);
+                        let p2i = format!("%str_p2i_{}", *temp_counter);
+                        let ireg = format!("%any_to_i64_{}", *temp_counter);
+                        *temp_counter += 1;
+                        ir.push_str(&format!(
+                            "  {} = ptrtoint i8* {} to i64\n  {} = call i64 @__omni_any_to_int(i64 {}, i64 {})\n",
+                            p2i, sptr, ireg, p2i, base_reg
+                        ));
+                        return TypedValue { reg: ireg, ty: IrType::I64 };
+                    }
+                    let inner_tv = self.eval_typed(first_arg, ir, scope_tree, string_constants, temp_counter);
+                    if inner_tv.ty == IrType::F64 {
+                        let ireg = self.coerce_to_i64(inner_tv, ir, temp_counter);
+                        return TypedValue { reg: ireg, ty: IrType::I64 };
+                    }
+                    let bits = self.coerce_to_raw_i64_bits(inner_tv, ir, temp_counter);
+                    let ireg = format!("%any_to_i64_{}", *temp_counter);
+                    *temp_counter += 1;
+                    ir.push_str(&format!("  {} = call i64 @__omni_any_to_int(i64 {}, i64 {})\n", ireg, bits, base_reg));
                     return TypedValue { reg: ireg, ty: IrType::I64 };
                 }
             }
@@ -5666,6 +7550,10 @@ impl<'a> CodeGenerator<'a> {
                 u_ptr
             };
             if !target_fn.is_empty() {
+                let safe_target_fn: String = target_fn
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+                    .collect();
                 let spawn_fn = if unwrap_start.starts_with("threading.Thread(") || unwrap_start.starts_with("Thread(") {
                     "@__omni_thread_spawn"
                 } else {
@@ -5673,7 +7561,7 @@ impl<'a> CodeGenerator<'a> {
                 };
                 ir.push_str(&format!(
                     "  call void {}(void (i8*)* @__omni_trampoline_{}, i8* {})\n",
-                    spawn_fn, target_fn, arg_reg
+                    spawn_fn, safe_target_fn, arg_reg
                 ));
             }
             return TypedValue { reg: "0".to_string(), ty: IrType::I64 };
@@ -5693,8 +7581,29 @@ impl<'a> CodeGenerator<'a> {
             if parts.len() == 2 {
                 let rec = parts[0].trim();
                 let fld = parts[1].trim();
-                if let Some(b) = scope_tree.resolve(rec) {
-                    if b.type_hint.starts_with("%struct.") {
+                let resolved_rec: Option<SymbolBinding> = scope_tree.resolve(rec).cloned().or_else(|| {
+                    scope_tree.module_globals.get(rec).map(|glob_sym| SymbolBinding {
+                        name: rec.to_string(),
+                        llvm_ptr: glob_sym.clone(),
+                        type_hint: "i64".to_string(),
+                        is_scoped: false,
+                    })
+                });
+                if let Some(b) = resolved_rec {
+                    let any_class_prop = scope_tree.class_properties.values().any(|s| s.contains(fld));
+                    let has_diff_offset = b
+                        .type_hint
+                        .strip_prefix("%struct.")
+                        .map(|s| s.trim_end_matches('*'))
+                        .and_then(|cn| scope_tree.class_fields.get(cn).and_then(|m| m.get(fld)))
+                        .map(|&my_idx| {
+                            scope_tree
+                                .class_fields
+                                .values()
+                                .any(|m| m.get(fld).map(|&oi| oi != my_idx).unwrap_or(false))
+                        })
+                        .unwrap_or(false);
+                    if b.type_hint.starts_with("%struct.") && !any_class_prop && !has_diff_offset {
                         let cls_name = b.type_hint.trim_start_matches("%struct.").trim_end_matches('*');
                         if let Some(&f_idx) = scope_tree.class_fields.get(cls_name).and_then(|m| m.get(fld)) {
                             let inst_ld = format!("%inst_fld_eval_{}", *temp_counter);
@@ -5732,7 +7641,254 @@ impl<'a> CodeGenerator<'a> {
                             }
                             return TypedValue { reg: val64, ty: IrType::I64 };
                         }
+                        if scope_tree.method_defining_class.contains_key(&(cls_name.to_string(), fld.to_string())) {
+                            let def_cls = scope_tree.resolve_defining_class(cls_name, fld);
+                            let bid = *temp_counter;
+                            *temp_counter += 1;
+                            let inst_ld = format!("%bm_inst_{}", bid);
+                            let bm_self = format!("%bm_self_{}", bid);
+                            let bm_fn = format!("%bm_fn_{}", bid);
+                            let bm_clos = format!("%bm_clos_{}", bid);
+                            ir.push_str(&format!(
+                                "  {} = load %struct.{}*, %struct.{}** {}\n  {} = bitcast %struct.{}* {} to i8*\n  {} = bitcast i64 (i64, i64, i64, i64, i64, i64, i64)* @__omni_bmethod_{}_{} to i8*\n  {} = call i8* @__omni_closure_create(i8* {}, i8* {})\n  call void @__omni_c_return_ptr(i8* {})\n",
+                                inst_ld, cls_name, cls_name, b.llvm_ptr,
+                                bm_self, cls_name, inst_ld,
+                                bm_fn, def_cls, fld,
+                                bm_clos, bm_fn, bm_self, bm_clos
+                            ));
+                            return TypedValue { reg: bm_clos, ty: IrType::Ptr };
+                        }
+                    } else if b.type_hint.starts_with("%struct.")
+                        || b.type_hint == "i64"
+                        || (b.type_hint.starts_with("i8*") && !b.type_hint.contains("omni_slice") && !b.type_hint.contains("omni_map"))
+                    {
+                        // Universal runtime duck-typed attribute/property read (`obj.fld` on untyped `i64`/`i8*` or polymorphic `%struct.*`):
+                        // inspects `@__omni_obj_get_type(obj)` and dispatches to either struct GEP or `@property` getter.
+                        let mut candidates: Vec<(u64, String, Option<usize>)> = Vec::new();
+                        for (cname, &tid) in &scope_tree.class_type_ids {
+                            let is_prop = scope_tree.class_properties.get(cname).map(|s| s.contains(fld)).unwrap_or(false);
+                            if is_prop {
+                                candidates.push((tid, cname.clone(), None));
+                            } else if let Some(&f_idx) = scope_tree.class_fields.get(cname).and_then(|m| m.get(fld)) {
+                                candidates.push((tid, cname.clone(), Some(f_idx)));
+                            }
+                        }
+                        candidates.sort_by_key(|(tid, _, _)| *tid);
+                        if !candidates.is_empty() {
+                            let df_id = *temp_counter;
+                            *temp_counter += 1;
+                            let raw_p = if b.type_hint.starts_with("%struct.") {
+                                let cls_name = b.type_hint.trim_start_matches("%struct.").trim_end_matches('*');
+                                let lds = format!("%dynf_lds_{}", df_id);
+                                let bc = format!("%dynf_raw_{}", df_id);
+                                ir.push_str(&format!(
+                                    "  {} = load %struct.{}*, %struct.{}** {}\n  {} = bitcast %struct.{}* {} to i8*\n",
+                                    lds, cls_name, cls_name, b.llvm_ptr, bc, cls_name, lds
+                                ));
+                                bc
+                            } else if b.type_hint == "i64" {
+                                let ld64 = format!("%dynf_ld64_{}", df_id);
+                                let i2p = format!("%dynf_raw_{}", df_id);
+                                ir.push_str(&format!(
+                                    "  {} = load i64, i64* {}\n  {} = inttoptr i64 {} to i8*\n",
+                                    ld64, b.llvm_ptr, i2p, ld64
+                                ));
+                                i2p
+                            } else {
+                                let ld = format!("%dynf_raw_{}", df_id);
+                                ir.push_str(&format!("  {} = load i8*, i8** {}\n", ld, b.llvm_ptr));
+                                ld
+                            };
+                            let res_slot = format!("%dynf_res_{}", df_id);
+                            let tid_reg = format!("%dynf_tid_{}", df_id);
+                            let lbl_done = format!("dynf_done_{}", df_id);
+                            ir.push_str(&format!(
+                                "  {} = alloca i64\n  store i64 0, i64* {}\n  {} = call i64 @__omni_obj_get_type(i8* {})\n  switch i64 {}, label %{} [\n",
+                                res_slot, res_slot, tid_reg, raw_p, tid_reg, lbl_done
+                            ));
+                            for (tid, _, _) in &candidates {
+                                ir.push_str(&format!("    i64 {}, label %dynf_c_{}_{}\n", tid, df_id, tid));
+                            }
+                            ir.push_str("  ]\n\n");
+                            for (tid, cname, f_idx_opt) in &candidates {
+                                if let Some(f_idx) = f_idx_opt {
+                                    let bc = format!("%dynf_bc_{}_{}", df_id, tid);
+                                    let gep = format!("%dynf_gep_{}_{}", df_id, tid);
+                                    let vld = format!("%dynf_v_{}_{}", df_id, tid);
+                                    ir.push_str(&format!(
+                                        "dynf_c_{}_{}:\n  {} = bitcast i8* {} to %struct.{}*\n  {} = getelementptr inbounds %struct.{}, %struct.{}* {}, i32 0, i32 {}\n  {} = load i64, i64* {}\n  store i64 {}, i64* {}\n  br label %{}\n\n",
+                                        df_id, tid, bc, raw_p, cname, gep, cname, cname, bc, f_idx, vld, gep, vld, res_slot, lbl_done
+                                    ));
+                                } else {
+                                    let def_cls = scope_tree.resolve_defining_class(cname, fld);
+                                    let pv = format!("%dynf_prop_{}_{}", df_id, tid);
+                                    ir.push_str(&format!(
+                                        "dynf_c_{}_{}:\n  {} = call i64 @__omni_method_{}_{}(i8* {}, i64 -581005069656919554, i64 -581005069656919554, i64 -581005069656919554, i64 -581005069656919554, i64 -581005069656919554)\n  store i64 {}, i64* {}\n  br label %{}\n\n",
+                                        df_id, tid, pv, def_cls, fld, raw_p, pv, res_slot, lbl_done
+                                    ));
+                                }
+                            }
+                            let out_r = format!("%dynf_out_{}", df_id);
+                            ir.push_str(&format!("{}:\n  {} = load i64, i64* {}\n", lbl_done, out_r, res_slot));
+                            return TypedValue { reg: out_r, ty: IrType::I64 };
+                        }
                     }
+                }
+            }
+        }
+
+        // Universal post-call / chained attribute & `@property` access: `requests.get(url).content`, `get_user().name`, `a.b.c`
+        if trimmed.contains('.')
+            && !trimmed.ends_with(')')
+            && !trimmed.ends_with(']')
+            && !trimmed.ends_with('}')
+        {
+            let mut last_top_dot: Option<usize> = None;
+            let mut d_paren = 0i32;
+            let mut d_brack = 0i32;
+            let mut d_brace = 0i32;
+            let mut in_sq = false;
+            let mut in_dq = false;
+            let mut esc = false;
+            for (idx, ch) in trimmed.char_indices() {
+                if esc {
+                    esc = false;
+                    continue;
+                }
+                if ch == '\\' && (in_sq || in_dq) {
+                    esc = true;
+                    continue;
+                }
+                if ch == '\'' && !in_dq {
+                    in_sq = !in_sq;
+                    continue;
+                }
+                if ch == '"' && !in_sq {
+                    in_dq = !in_dq;
+                    continue;
+                }
+                if !in_sq && !in_dq {
+                    match ch {
+                        '(' => d_paren += 1,
+                        ')' => d_paren -= 1,
+                        '[' => d_brack += 1,
+                        ']' => d_brack -= 1,
+                        '{' => d_brace += 1,
+                        '}' => d_brace -= 1,
+                        '.' if d_paren == 0 && d_brack == 0 && d_brace == 0 => {
+                            last_top_dot = Some(idx);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(dot_idx) = last_top_dot {
+                let base_expr = trimmed[..dot_idx].trim();
+                let attr = trimmed[dot_idx + 1..].trim();
+                let attr_is_ident = !attr.is_empty()
+                    && !attr.as_bytes()[0].is_ascii_digit()
+                    && attr.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                let base_is_expr = base_expr.ends_with(')')
+                    || base_expr.ends_with(']')
+                    || (base_expr.contains('.')
+                        && base_expr
+                            .split('.')
+                            .next()
+                            .map(|r| scope_tree.resolve(r.trim()).is_some())
+                            .unwrap_or(false));
+                if attr_is_ident && base_is_expr {
+                    let base_tv = self.eval_typed(base_expr, ir, scope_tree, string_constants, temp_counter);
+                    if let IrType::StructPtr(ref cls_name) = base_tv.ty {
+                        if scope_tree.class_properties.get(cls_name).map(|s| s.contains(attr)).unwrap_or(false) {
+                            let def_cls = scope_tree.resolve_defining_class(cls_name, attr);
+                            let raw_b = format!("%pcattr_raw_{}", *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!("  {} = bitcast %struct.{}* {} to i8*\n", raw_b, cls_name, base_tv.reg));
+                            return self.emit_method_dispatch(
+                                Some(cls_name),
+                                &def_cls,
+                                attr,
+                                &raw_b,
+                                &[],
+                                true,
+                                ir,
+                                scope_tree,
+                                string_constants,
+                                temp_counter,
+                            );
+                        }
+                        if let Some(&f_idx) = scope_tree.class_fields.get(cls_name).and_then(|m| m.get(attr)) {
+                            let gep = format!("%pcattr_gep_{}", *temp_counter);
+                            let v64 = format!("%pcattr_v64_{}", *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!(
+                                "  {} = getelementptr inbounds %struct.{}, %struct.{}* {}, i32 0, i32 {}\n  {} = load i64, i64* {}\n",
+                                gep, cls_name, cls_name, base_tv.reg, f_idx, v64, gep
+                            ));
+                            return TypedValue { reg: v64, ty: IrType::I64 };
+                        }
+                        if scope_tree.method_defining_class.contains_key(&(cls_name.clone(), attr.to_string())) {
+                            let def_cls = scope_tree.resolve_defining_class(cls_name, attr);
+                            let bid = *temp_counter;
+                            *temp_counter += 1;
+                            let bm_self = format!("%bm_self_{}", bid);
+                            let bm_fn = format!("%bm_fn_{}", bid);
+                            let bm_clos = format!("%bm_clos_{}", bid);
+                            ir.push_str(&format!(
+                                "  {} = bitcast %struct.{}* {} to i8*\n  {} = bitcast i64 (i64, i64, i64, i64, i64, i64, i64)* @__omni_bmethod_{}_{} to i8*\n  {} = call i8* @__omni_closure_create(i8* {}, i8* {})\n  call void @__omni_c_return_ptr(i8* {})\n",
+                                bm_self, cls_name, base_tv.reg, bm_fn, def_cls, attr, bm_clos, bm_fn, bm_self, bm_clos
+                            ));
+                            return TypedValue { reg: bm_clos, ty: IrType::Ptr };
+                        }
+                    }
+                    let raw_p = self.coerce_to_ptr(base_tv, ir, temp_counter);
+                    let mut candidates: Vec<(u64, String, Option<usize>)> = Vec::new();
+                    for (cname, &tid) in &scope_tree.class_type_ids {
+                        let is_prop = scope_tree.class_properties.get(cname).map(|s| s.contains(attr)).unwrap_or(false);
+                        if is_prop {
+                            candidates.push((tid, cname.clone(), None));
+                        } else if let Some(&f_idx) = scope_tree.class_fields.get(cname).and_then(|m| m.get(attr)) {
+                            candidates.push((tid, cname.clone(), Some(f_idx)));
+                        }
+                    }
+                    candidates.sort_by_key(|(tid, _, _)| *tid);
+                    if !candidates.is_empty() {
+                        let df_id = *temp_counter;
+                        *temp_counter += 1;
+                        let res_slot = format!("%pcattr_res_{}", df_id);
+                        let tid_reg = format!("%pcattr_tid_{}", df_id);
+                        let lbl_done = format!("pcattr_done_{}", df_id);
+                        ir.push_str(&format!(
+                            "  {} = alloca i64\n  store i64 0, i64* {}\n  {} = call i64 @__omni_obj_get_type(i8* {})\n  switch i64 {}, label %{} [\n",
+                            res_slot, res_slot, tid_reg, raw_p, tid_reg, lbl_done
+                        ));
+                        for (tid, _, _) in &candidates {
+                            ir.push_str(&format!("    i64 {}, label %pcattr_c_{}_{}\n", tid, df_id, tid));
+                        }
+                        ir.push_str("  ]\n\n");
+                        for (tid, cname, f_idx_opt) in &candidates {
+                            if let Some(f_idx) = f_idx_opt {
+                                let bc = format!("%pcattr_bc_{}_{}", df_id, tid);
+                                let gep = format!("%pcattr_gep_{}_{}", df_id, tid);
+                                let vld = format!("%pcattr_v_{}_{}", df_id, tid);
+                                ir.push_str(&format!(
+                                    "pcattr_c_{}_{}:\n  {} = bitcast i8* {} to %struct.{}*\n  {} = getelementptr inbounds %struct.{}, %struct.{}* {}, i32 0, i32 {}\n  {} = load i64, i64* {}\n  store i64 {}, i64* {}\n  br label %{}\n\n",
+                                    df_id, tid, bc, raw_p, cname, gep, cname, cname, bc, f_idx, vld, gep, vld, res_slot, lbl_done
+                                ));
+                            } else {
+                                let def_cls = scope_tree.resolve_defining_class(cname, attr);
+                                let pv = format!("%pcattr_prop_{}_{}", df_id, tid);
+                                ir.push_str(&format!(
+                                    "pcattr_c_{}_{}:\n  {} = call i64 @__omni_method_{}_{}(i8* {}, i64 -581005069656919554, i64 -581005069656919554, i64 -581005069656919554, i64 -581005069656919554, i64 -581005069656919554)\n  store i64 {}, i64* {}\n  br label %{}\n\n",
+                                    df_id, tid, pv, def_cls, attr, raw_p, pv, res_slot, lbl_done
+                                ));
+                            }
+                        }
+                        let out_r = format!("%pcattr_out_{}", df_id);
+                        ir.push_str(&format!("{}:\n  {} = load i64, i64* {}\n", lbl_done, out_r, res_slot));
+                        return TypedValue { reg: out_r, ty: IrType::I64 };
+                    }
+                    return TypedValue { reg: "0".to_string(), ty: IrType::I64 };
                 }
             }
         }
@@ -5833,7 +7989,17 @@ impl<'a> CodeGenerator<'a> {
                                 || call_target.contains('|')
                                 || call_target.contains("func")
                                 || call_target.contains("->"))));
-                let is_valid_call_target = is_ident_or_dot || is_curried_or_iife;
+                let is_chained_method_call = call_target
+                    .rsplit_once('.')
+                    .map_or(false, |(recv, tail)| {
+                        let r = recv.trim();
+                        let t = tail.trim();
+                        !r.is_empty()
+                            && (r.ends_with(')') || r.ends_with(']'))
+                            && !t.is_empty()
+                            && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    });
+                let is_valid_call_target = is_ident_or_dot || is_curried_or_iife || is_chained_method_call;
 
                 if is_valid_call_target {
                     let args_str = &trimmed[lp + 1..trimmed.len() - 1];
@@ -5849,8 +8015,8 @@ impl<'a> CodeGenerator<'a> {
                             let rec = parts[parts.len() - 2].trim();
                             let method = parts[parts.len() - 1].trim();
 
-                            // Socket operations
-                            if rec == "socket" && method == "socket" {
+                            // Socket operations (only when no prelude/user `socket` factory is defined)
+                            if rec == "socket" && method == "socket" && !scope_tree.known_functions.contains("socket") {
                                 ir.push_str("  call void @__omni_c_return_ptr(i8* null)\n");
                                 let sock_fd = format!("%sock_fd_{}", *temp_counter);
                                 *temp_counter += 1;
@@ -5858,7 +8024,16 @@ impl<'a> CodeGenerator<'a> {
                                 return TypedValue { reg: sock_fd, ty: IrType::I32 };
                             }
 
-                            let is_user_method = scope_tree.has_user_struct_method(rec, method);
+                            let any_class_has_method = scope_tree
+                                .method_defining_class
+                                .keys()
+                                .any(|(_, m)| m == method);
+                            let rec_is_i32_fd = scope_tree
+                                .resolve(rec)
+                                .map(|b| b.type_hint == "i32")
+                                .unwrap_or(false);
+                            let is_user_method = scope_tree.has_user_struct_method(rec, method)
+                                || (any_class_has_method && !rec_is_i32_fd);
 
                             if !is_user_method && method == "send" {
                                 let r_fd = self.eval_val(rec, ir, scope_tree, string_constants, temp_counter);
@@ -5983,55 +8158,108 @@ impl<'a> CodeGenerator<'a> {
                                 return TypedValue { reg: "0".to_string(), ty: IrType::I64 };
                             }
 
-                            if let Some(b) = scope_tree.resolve(rec) {
-                                if b.type_hint.starts_with("%struct.") {
-                                    let cls_name = b.type_hint.trim_start_matches("%struct.").trim_end_matches('*');
-                                    let def_cls = scope_tree.resolve_defining_class(cls_name, method);
+                            // Resolve either a direct receiver `x.m(...)` or a chained receiver `self.adapters.pop(...)` / `re.match(s).groups()`
+                            let resolved_dyn_inst: Option<String> = if is_chained_method_call {
+                                let (recv_expr, _) = call_target.rsplit_once('.').unwrap();
+                                let ptv = self.eval_typed(recv_expr.trim(), ir, scope_tree, string_constants, temp_counter);
+                                Some(self.coerce_to_ptr(ptv, ir, temp_counter))
+                            } else if parts.len() == 2 {
+                                if let Some(b) = scope_tree.resolve(rec).cloned() {
+                                    if b.type_hint.starts_with("%struct.") {
+                                        let cls_name = b.type_hint.trim_start_matches("%struct.").trim_end_matches('*');
+                                        if !scope_tree.method_defining_class.contains_key(&(cls_name.to_string(), method.to_string())) {
+                                            if let Some(&f_idx) = scope_tree.class_fields.get(cls_name).and_then(|m| m.get(method)) {
+                                                // Callable stored in a struct field (`self.ConnectionCls(...)`, `self.callback(...)`):
+                                                // load the function/closure/class-ctor pointer from the field and invoke it indirectly.
+                                                let cid = *temp_counter;
+                                                *temp_counter += 1;
+                                                let inst_ld = format!("%inst_fcall_ld_{}", cid);
+                                                let fgep = format!("%fcall_gep_{}", cid);
+                                                let f64 = format!("%fcall_64_{}", cid);
+                                                let fp = format!("%fcall_p_{}", cid);
+                                                ir.push_str(&format!(
+                                                    "  {} = load %struct.{}*, %struct.{}** {}\n  {} = getelementptr inbounds %struct.{}, %struct.{}* {}, i32 0, i32 {}\n  {} = load i64, i64* {}\n  {} = inttoptr i64 {} to i8*\n",
+                                                    inst_ld, cls_name, cls_name, b.llvm_ptr,
+                                                    fgep, cls_name, cls_name, inst_ld, f_idx,
+                                                    f64, fgep, fp, f64
+                                                ));
+                                                // Resolve default class/function param_defs if this field's default is a known class or function
+                                                // (e.g., `response_class = HTTPResponse`, `ConnectionCls = HTTPSConnection`) so keyword args map to exact slots.
+                                                let field_pdefs = scope_tree
+                                                    .class_field_order
+                                                    .get(cls_name)
+                                                    .and_then(|ord| ord.get(f_idx))
+                                                    .and_then(|(_, _, dv_opt)| dv_opt.as_deref())
+                                                    .and_then(|dv| {
+                                                        let tail = dv.trim().rsplit('.').next().unwrap_or(dv.trim()).trim();
+                                                        scope_tree
+                                                            .method_param_defs
+                                                            .get(&(tail.to_string(), "__init__".to_string()))
+                                                            .or_else(|| scope_tree.fn_param_defs.get(tail))
+                                                    });
+                                                let call_args = if let Some(pdefs) = field_pdefs {
+                                                    self.eval_call_args_with_defaults(
+                                                        &raw_args,
+                                                        Some(pdefs),
+                                                        6,
+                                                        ir,
+                                                        scope_tree,
+                                                        string_constants,
+                                                        temp_counter,
+                                                    )
+                                                } else {
+                                                    let mut ca = Vec::with_capacity(6);
+                                                    for a in &raw_args {
+                                                        let a_t = a.trim();
+                                                        if a_t.starts_with("**") || a_t.starts_with('*') {
+                                                            continue;
+                                                        }
+                                                        let clean = Self::strip_kwarg_prefix(a_t);
+                                                        let atv = self.eval_typed(clean, ir, scope_tree, string_constants, temp_counter);
+                                                        ca.push(self.coerce_to_raw_i64_bits(atv, ir, temp_counter));
+                                                        if ca.len() == 6 {
+                                                            break;
+                                                        }
+                                                    }
+                                                    while ca.len() < 6 {
+                                                        ca.push(OMNI_UNSET_SENTINEL.to_string());
+                                                    }
+                                                    ca
+                                                };
+                                                let fmt6 = call_args.iter().map(|r| format!("i64 {}", r)).collect::<Vec<_>>().join(", ");
+                                                let is_null = format!("%fcall_null_{}", cid);
+                                                let cfn = format!("%fcall_fn_{}", cid);
+                                                let cenv = format!("%fcall_env_{}", cid);
+                                                let has_env = format!("%fcall_henv_{}", cid);
+                                                let env64 = format!("%fcall_env64_{}", cid);
+                                                let fenv = format!("%fcall_fenv_{}", cid);
+                                                let fbare = format!("%fcall_fbare_{}", cid);
+                                                let renv = format!("%fcall_renv_{}", cid);
+                                                let rbare = format!("%fcall_rbare_{}", cid);
+                                                let rphi = format!("%fcall_ret_{}", cid);
+                                                ir.push_str(&format!(
+                                                    "  {} = icmp eq i8* {}, null\n  br i1 {}, label %fcall_null_{}, label %fcall_valid_{}\n\nfcall_valid_{}:\n  call void @__omni_c_return_ptr(i8* null)\n  {} = call i8* @__omni_closure_fn(i8* {})\n  {} = call i8* @__omni_closure_env(i8* {})\n  {} = icmp ne i8* {}, null\n  br i1 {}, label %fcall_env_{}, label %fcall_bare_{}\n\nfcall_env_{}:\n  {} = ptrtoint i8* {} to i64\n  {} = bitcast i8* {} to i64 (i64, i64, i64, i64, i64, i64, i64)*\n  {} = call i64 {}(i64 {}, {})\n  br label %fcall_cont_{}\n\nfcall_bare_{}:\n  {} = bitcast i8* {} to i64 (i64, i64, i64, i64, i64, i64)*\n  {} = call i64 {}({})\n  br label %fcall_cont_{}\n\nfcall_null_{}:\n  br label %fcall_cont_{}\n\nfcall_cont_{}:\n  {} = phi i64 [ {}, %fcall_env_{} ], [ {}, %fcall_bare_{} ], [ 0, %fcall_null_{} ]\n",
+                                                    is_null, fp, is_null, cid, cid,
+                                                    cid, cfn, fp, cenv, fp, has_env, cenv, has_env, cid, cid,
+                                                    cid, env64, cenv, fenv, cfn, renv, fenv, env64, fmt6, cid,
+                                                    cid, fbare, cfn, rbare, fbare, fmt6, cid,
+                                                    cid, cid,
+                                                    cid, rphi, renv, cid, rbare, cid, cid
+                                                ));
+                                                return TypedValue { reg: rphi, ty: IrType::I64 };
+                                            }
+                                        }
+                                        let def_cls = scope_tree.resolve_defining_class(cls_name, method);
 
-                                    let inst_ld = format!("%inst_call_ld_{}", *temp_counter);
-                                    *temp_counter += 1;
-                                    ir.push_str(&format!("  {} = load %struct.{}*, %struct.{}** {}\n", inst_ld, cls_name, cls_name, b.llvm_ptr));
-                                    let raw_inst = format!("%raw_call_inst_{}", *temp_counter);
-                                    *temp_counter += 1;
-                                    ir.push_str(&format!("  {} = bitcast %struct.{}* {} to i8*\n", raw_inst, cls_name, inst_ld));
+                                        let inst_ld = format!("%inst_call_ld_{}", *temp_counter);
+                                        *temp_counter += 1;
+                                        ir.push_str(&format!("  {} = load %struct.{}*, %struct.{}** {}\n", inst_ld, cls_name, cls_name, b.llvm_ptr));
+                                        let raw_inst = format!("%raw_call_inst_{}", *temp_counter);
+                                        *temp_counter += 1;
+                                        ir.push_str(&format!("  {} = bitcast %struct.{}* {} to i8*\n", raw_inst, cls_name, inst_ld));
 
-                                    return self.emit_method_dispatch(
-                                        Some(cls_name),
-                                        &def_cls,
-                                        method,
-                                        &raw_inst,
-                                        &raw_args,
-                                        true,
-                                        ir,
-                                        scope_tree,
-                                        string_constants,
-                                        temp_counter,
-                                    );
-                                } else if b.type_hint.starts_with("i8*") || b.type_hint == "i64" {
-                                    let mut matching_defs: Vec<&String> = scope_tree
-                                        .method_defining_class
-                                        .iter()
-                                        .filter_map(|((_, m), dc)| if m == method { Some(dc) } else { None })
-                                        .collect();
-                                    matching_defs.sort();
-                                    if let Some(first_def) = matching_defs.first() {
-                                        let def_cls = (*first_def).clone();
-                                        let raw_inst = if b.type_hint.starts_with("i8*") {
-                                            let ld = format!("%raw_i8_inst_{}", *temp_counter);
-                                            *temp_counter += 1;
-                                            ir.push_str(&format!("  {} = load i8*, i8** {}\n", ld, b.llvm_ptr));
-                                            ld
-                                        } else {
-                                            let ld64 = format!("%raw_i64_inst_{}", *temp_counter);
-                                            *temp_counter += 1;
-                                            ir.push_str(&format!("  {} = load i64, i64* {}\n", ld64, b.llvm_ptr));
-                                            let i2p = format!("%raw_i64_i8_{}", *temp_counter);
-                                            *temp_counter += 1;
-                                            ir.push_str(&format!("  {} = inttoptr i64 {} to i8*\n", i2p, ld64));
-                                            i2p
-                                        };
                                         return self.emit_method_dispatch(
-                                            None,
+                                            Some(cls_name),
                                             &def_cls,
                                             method,
                                             &raw_inst,
@@ -6042,11 +8270,395 @@ impl<'a> CodeGenerator<'a> {
                                             string_constants,
                                             temp_counter,
                                         );
+                                    } else if b.type_hint.starts_with("i8*") {
+                                        let ld = format!("%raw_i8_inst_{}", *temp_counter);
+                                        *temp_counter += 1;
+                                        ir.push_str(&format!("  {} = load i8*, i8** {}\n", ld, b.llvm_ptr));
+                                        Some(ld)
+                                    } else if b.type_hint == "i64" || b.type_hint.starts_with("i64 (") {
+                                        let ld64 = format!("%raw_i64_inst_{}", *temp_counter);
+                                        *temp_counter += 1;
+                                        ir.push_str(&format!("  {} = load i64, i64* {}\n", ld64, b.llvm_ptr));
+                                        let i2p = format!("%raw_i64_i8_{}", *temp_counter);
+                                        *temp_counter += 1;
+                                        ir.push_str(&format!("  {} = inttoptr i64 {} to i8*\n", i2p, ld64));
+                                        Some(i2p)
+                                    } else {
+                                        None
                                     }
+                                } else if !scope_tree.known_functions.contains(method)
+                                    && scope_tree.module_globals.contains_key(rec)
+                                {
+                                    let glob_sym = &scope_tree.module_globals[rec];
+                                    let ld64 = format!("%glob_inst64_{}", *temp_counter);
+                                    let i2p = format!("%glob_inst_i8_{}", *temp_counter);
+                                    *temp_counter += 1;
+                                    ir.push_str(&format!(
+                                        "  {} = load i64, i64* {}\n  {} = inttoptr i64 {} to i8*\n",
+                                        ld64, glob_sym, i2p, ld64
+                                    ));
+                                    Some(i2p)
+                                } else {
+                                    None
                                 }
-                            } else if scope_tree.class_fields.contains_key(rec) {
-                                // Static / Base class method invocation: ClassName.method(instance, args...)
-                                let def_cls = scope_tree.resolve_defining_class(rec, method);
+                            } else if parts.len() >= 3
+                                && (scope_tree.resolve(parts[0].trim()).is_some()
+                                    || scope_tree.module_globals.contains_key(parts[0].trim()))
+                            {
+                                let prefix_expr = parts[..parts.len() - 1].join(".");
+                                let ptv = self.eval_typed(&prefix_expr, ir, scope_tree, string_constants, temp_counter);
+                                Some(self.coerce_to_ptr(ptv, ir, temp_counter))
+                            } else {
+                                None
+                            };
+
+                            if let Some(raw_inst) = resolved_dyn_inst {
+                                    let mut matching_defs: Vec<&String> = scope_tree
+                                        .method_defining_class
+                                        .iter()
+                                        .filter_map(|((_, m), dc)| if m == method { Some(dc) } else { None })
+                                        .collect();
+                                    matching_defs.sort();
+
+                                    // Universal polymorphic container/string/object method dispatch on untyped `i64`/`i8*`
+                                    // or chained field receivers (`self.adapters.pop`, `url.lower`, `self.log.append`):
+                                    // checks `@__omni_ptr_kind(raw_inst)` at runtime.
+                                    let is_dyn_map_method = matches!(method, "get" | "keys" | "values" | "pop" | "setdefault" | "copy");
+                                    let is_dyn_slice_method = matches!(method, "append" | "push" | "pop" | "copy" | "extend");
+                                    let is_dyn_str_method = matches!(method, "lower" | "upper" | "strip" | "lstrip" | "rstrip" | "trim" | "trimStart" | "trimEnd" | "trim_start" | "trim_end" | "startswith" | "endswith" | "encode" | "decode" | "partition" | "rpartition" | "split" | "replace" | "isascii" | "is_ascii" | "find" | "indexOf");
+                                    if is_dyn_map_method || is_dyn_slice_method || is_dyn_str_method || !matching_defs.is_empty() {
+                                        let dm_id = *temp_counter;
+                                        *temp_counter += 1;
+                                        let res_slot = format!("%dynm_res_{}", dm_id);
+                                        let pk_reg = format!("%dynm_pk_{}", dm_id);
+                                        let lbl_chk_sl = format!("dynm_chk_sl_{}", dm_id);
+                                        let lbl_chk_str = format!("dynm_chk_str_{}", dm_id);
+                                        let lbl_chk_obj = format!("dynm_chk_obj_{}", dm_id);
+                                        let lbl_done = format!("dynm_done_{}", dm_id);
+                                        ir.push_str(&format!(
+                                            "  {} = alloca i64\n  store i64 0, i64* {}\n  {} = call i64 @__omni_ptr_kind(i8* {})\n",
+                                            res_slot, res_slot, pk_reg, raw_inst
+                                        ));
+
+                                        if is_dyn_map_method {
+                                            let is_mp = format!("%dynm_ismp_{}", dm_id);
+                                            let lbl_mp = format!("dynm_mp_{}", dm_id);
+                                            ir.push_str(&format!(
+                                                "  {} = icmp eq i64 {}, 2\n  br i1 {}, label %{}, label %{}\n\n{}:\n",
+                                                is_mp, pk_reg, is_mp, lbl_mp, lbl_chk_sl, lbl_mp
+                                            ));
+                                            match method {
+                                                "get" if !raw_args.is_empty() => {
+                                                    let kp = self.eval_str_ptr(Self::strip_kwarg_prefix(&raw_args[0]), ir, scope_tree, string_constants, temp_counter);
+                                                    let has_k = format!("%dynm_hask_{}", *temp_counter);
+                                                    let gv = format!("%dynm_gv_{}", *temp_counter);
+                                                    let lbl_hit = format!("dynm_ghit_{}", dm_id);
+                                                    let lbl_miss = format!("dynm_gmiss_{}", dm_id);
+                                                    *temp_counter += 1;
+                                                    ir.push_str(&format!(
+                                                        "  {} = call i1 @__omni_map_contains(i8* {}, i8* {})\n  br i1 {}, label %{}, label %{}\n\n{}:\n  {} = call i64 @__omni_map_get(i8* {}, i8* {})\n  store i64 {}, i64* {}\n  br label %{}\n\n{}:\n",
+                                                        has_k, raw_inst, kp, has_k, lbl_hit, lbl_miss,
+                                                        lbl_hit, gv, raw_inst, kp, gv, res_slot, lbl_done,
+                                                        lbl_miss
+                                                    ));
+                                                    let def_bits = if raw_args.len() >= 2 {
+                                                        let dtv = self.eval_typed(Self::strip_kwarg_prefix(&raw_args[1]), ir, scope_tree, string_constants, temp_counter);
+                                                        self.coerce_to_raw_i64_bits(dtv, ir, temp_counter)
+                                                    } else {
+                                                        OMNI_NULL_SENTINEL.to_string()
+                                                    };
+                                                    ir.push_str(&format!("  store i64 {}, i64* {}\n  br label %{}\n\n", def_bits, res_slot, lbl_done));
+                                                }
+                                                "setdefault" if !raw_args.is_empty() => {
+                                                    let kp = self.eval_str_ptr(Self::strip_kwarg_prefix(&raw_args[0]), ir, scope_tree, string_constants, temp_counter);
+                                                    let def_bits = if raw_args.len() >= 2 {
+                                                        let dtv = self.eval_typed(Self::strip_kwarg_prefix(&raw_args[1]), ir, scope_tree, string_constants, temp_counter);
+                                                        self.coerce_to_raw_i64_bits(dtv, ir, temp_counter)
+                                                    } else {
+                                                        OMNI_NULL_SENTINEL.to_string()
+                                                    };
+                                                    let sd = format!("%dynm_sd_{}", *temp_counter);
+                                                    *temp_counter += 1;
+                                                    ir.push_str(&format!(
+                                                        "  {} = call i64 @__omni_map_setdefault_typed(i8* {}, i8* {}, i64 {}, i64 0)\n  store i64 {}, i64* {}\n  br label %{}\n\n",
+                                                        sd, raw_inst, kp, def_bits, sd, res_slot, lbl_done
+                                                    ));
+                                                }
+                                                "keys" => {
+                                                    let kr = format!("%dynm_keys_{}", *temp_counter);
+                                                    let k64 = format!("%dynm_keys64_{}", *temp_counter);
+                                                    *temp_counter += 1;
+                                                    ir.push_str(&format!(
+                                                        "  {} = call i8* @__omni_map_keys(i8* {})\n  {} = ptrtoint i8* {} to i64\n  store i64 {}, i64* {}\n  br label %{}\n\n",
+                                                        kr, raw_inst, k64, kr, k64, res_slot, lbl_done
+                                                    ));
+                                                }
+                                                "values" => {
+                                                    let vr = format!("%dynm_vals_{}", *temp_counter);
+                                                    let v64 = format!("%dynm_vals64_{}", *temp_counter);
+                                                    *temp_counter += 1;
+                                                    ir.push_str(&format!(
+                                                        "  {} = call i8* @__omni_map_values(i8* {})\n  {} = ptrtoint i8* {} to i64\n  store i64 {}, i64* {}\n  br label %{}\n\n",
+                                                        vr, raw_inst, v64, vr, v64, res_slot, lbl_done
+                                                    ));
+                                                }
+                                                "copy" => {
+                                                    let cr = format!("%dynm_mcpy_{}", *temp_counter);
+                                                    let c64 = format!("%dynm_mcpy64_{}", *temp_counter);
+                                                    *temp_counter += 1;
+                                                    ir.push_str(&format!(
+                                                        "  {} = call i8* @__omni_map_copy(i8* {})\n  call void @__omni_c_return_ptr(i8* {})\n  {} = ptrtoint i8* {} to i64\n  store i64 {}, i64* {}\n  br label %{}\n\n",
+                                                        cr, raw_inst, cr, c64, cr, c64, res_slot, lbl_done
+                                                    ));
+                                                }
+                                                "pop" if !raw_args.is_empty() => {
+                                                    let kp = self.eval_str_ptr(Self::strip_kwarg_prefix(&raw_args[0]), ir, scope_tree, string_constants, temp_counter);
+                                                    let has_k = format!("%dynm_phask_{}", *temp_counter);
+                                                    let gv = format!("%dynm_pgv_{}", *temp_counter);
+                                                    let lbl_hit = format!("dynm_phit_{}", dm_id);
+                                                    let lbl_miss = format!("dynm_pmiss_{}", dm_id);
+                                                    *temp_counter += 1;
+                                                    ir.push_str(&format!(
+                                                        "  {} = call i1 @__omni_map_contains(i8* {}, i8* {})\n  br i1 {}, label %{}, label %{}\n\n{}:\n  {} = call i64 @__omni_map_get(i8* {}, i8* {})\n  call void @__omni_map_delete(i8* {}, i8* {})\n  store i64 {}, i64* {}\n  br label %{}\n\n{}:\n",
+                                                        has_k, raw_inst, kp, has_k, lbl_hit, lbl_miss,
+                                                        lbl_hit, gv, raw_inst, kp, raw_inst, kp, gv, res_slot, lbl_done,
+                                                        lbl_miss
+                                                    ));
+                                                    let def_bits = if raw_args.len() >= 2 {
+                                                        let dtv = self.eval_typed(Self::strip_kwarg_prefix(&raw_args[1]), ir, scope_tree, string_constants, temp_counter);
+                                                        self.coerce_to_raw_i64_bits(dtv, ir, temp_counter)
+                                                    } else {
+                                                        OMNI_NULL_SENTINEL.to_string()
+                                                    };
+                                                    ir.push_str(&format!("  store i64 {}, i64* {}\n  br label %{}\n\n", def_bits, res_slot, lbl_done));
+                                                }
+                                                _ => {
+                                                    ir.push_str(&format!("  br label %{}\n\n", lbl_done));
+                                                }
+                                            }
+                                            ir.push_str(&format!("{}:\n", lbl_chk_sl));
+                                        }
+
+                                        if is_dyn_slice_method {
+                                            let is_sl = format!("%dynm_issl_{}", dm_id);
+                                            let lbl_sl = format!("dynm_sl_{}", dm_id);
+                                            ir.push_str(&format!(
+                                                "  {} = icmp eq i64 {}, 1\n  br i1 {}, label %{}, label %{}\n\n{}:\n",
+                                                is_sl, pk_reg, is_sl, lbl_sl, lbl_chk_str, lbl_sl
+                                            ));
+                                            match method {
+                                                "append" | "push" if !raw_args.is_empty() => {
+                                                    let atv = self.eval_typed(Self::strip_kwarg_prefix(&raw_args[0]), ir, scope_tree, string_constants, temp_counter);
+                                                    let abits = self.coerce_to_raw_i64_bits(atv, ir, temp_counter);
+                                                    ir.push_str(&format!(
+                                                        "  call void @__omni_slice_append(i8* {}, i64 {})\n  br label %{}\n\n",
+                                                        raw_inst, abits, lbl_done
+                                                    ));
+                                                }
+                                                "extend" if !raw_args.is_empty() => {
+                                                    let atv = self.eval_typed(Self::strip_kwarg_prefix(&raw_args[0]), ir, scope_tree, string_constants, temp_counter);
+                                                    let ap = self.coerce_to_ptr(atv, ir, temp_counter);
+                                                    ir.push_str(&format!(
+                                                        "  call void @__omni_slice_extend(i8* {}, i8* {})\n  br label %{}\n\n",
+                                                        raw_inst, ap, lbl_done
+                                                    ));
+                                                }
+                                                "pop" => {
+                                                    let pv = format!("%dynm_spop_{}", *temp_counter);
+                                                    *temp_counter += 1;
+                                                    ir.push_str(&format!(
+                                                        "  {} = call i64 @__omni_slice_pop(i8* {})\n  store i64 {}, i64* {}\n  br label %{}\n\n",
+                                                        pv, raw_inst, pv, res_slot, lbl_done
+                                                    ));
+                                                }
+                                                "copy" => {
+                                                    let cr = format!("%dynm_scpy_{}", *temp_counter);
+                                                    let c64 = format!("%dynm_scpy64_{}", *temp_counter);
+                                                    *temp_counter += 1;
+                                                    ir.push_str(&format!(
+                                                        "  {} = call i8* @__omni_slice_copy(i8* {})\n  call void @__omni_c_return_ptr(i8* {})\n  {} = ptrtoint i8* {} to i64\n  store i64 {}, i64* {}\n  br label %{}\n\n",
+                                                        cr, raw_inst, cr, c64, cr, c64, res_slot, lbl_done
+                                                    ));
+                                                }
+                                                _ => {
+                                                    ir.push_str(&format!("  br label %{}\n\n", lbl_done));
+                                                }
+                                            }
+                                            ir.push_str(&format!("{}:\n", lbl_chk_str));
+                                        }
+
+                                        if is_dyn_str_method {
+                                            let is_st = format!("%dynm_isst_{}", dm_id);
+                                            let lbl_st = format!("dynm_st_{}", dm_id);
+                                            ir.push_str(&format!(
+                                                "  {} = icmp eq i64 {}, 6\n  br i1 {}, label %{}, label %{}\n\n{}:\n",
+                                                is_st, pk_reg, is_st, lbl_st, lbl_chk_obj, lbl_st
+                                            ));
+                                            match method {
+                                                "lower" | "upper" => {
+                                                    let rfn = if method == "lower" { "@__omni_str_lower" } else { "@__omni_str_upper" };
+                                                    let sr = format!("%dynm_sr_{}", *temp_counter);
+                                                    let s64 = format!("%dynm_s64_{}", *temp_counter);
+                                                    *temp_counter += 1;
+                                                    ir.push_str(&format!(
+                                                        "  {} = call i8* {}(i8* {})\n  call void @__omni_c_return_ptr(i8* {})\n  {} = ptrtoint i8* {} to i64\n  store i64 {}, i64* {}\n  br label %{}\n\n",
+                                                        sr, rfn, raw_inst, sr, s64, sr, s64, res_slot, lbl_done
+                                                    ));
+                                                }
+                                                "strip" | "lstrip" | "rstrip" | "trim" | "trimStart" | "trimEnd" | "trim_start" | "trim_end" => {
+                                                    let mode: i64 = match method {
+                                                        "lstrip" | "trimStart" | "trim_start" => 1,
+                                                        "rstrip" | "trimEnd" | "trim_end" => 2,
+                                                        _ => 0,
+                                                    };
+                                                    let c_ptr = if raw_args.is_empty() {
+                                                        "null".to_string()
+                                                    } else {
+                                                        self.eval_str_ptr(Self::strip_kwarg_prefix(&raw_args[0]), ir, scope_tree, string_constants, temp_counter)
+                                                    };
+                                                    let sr = format!("%dynm_st_{}", *temp_counter);
+                                                    let s64 = format!("%dynm_st64_{}", *temp_counter);
+                                                    *temp_counter += 1;
+                                                    ir.push_str(&format!(
+                                                        "  {} = call i8* @__omni_str_strip(i8* {}, i8* {}, i64 {})\n  call void @__omni_c_return_ptr(i8* {})\n  {} = ptrtoint i8* {} to i64\n  store i64 {}, i64* {}\n  br label %{}\n\n",
+                                                        sr, raw_inst, c_ptr, mode, sr, s64, sr, s64, res_slot, lbl_done
+                                                    ));
+                                                }
+                                                "startswith" | "endswith" if !raw_args.is_empty() => {
+                                                    let rfn = if method == "startswith" { "@__omni_str_starts_with" } else { "@__omni_str_ends_with" };
+                                                    let ap = self.eval_str_ptr(Self::strip_kwarg_prefix(&raw_args[0]), ir, scope_tree, string_constants, temp_counter);
+                                                    let sw = format!("%dynm_sw_{}", *temp_counter);
+                                                    *temp_counter += 1;
+                                                    ir.push_str(&format!(
+                                                        "  {} = call i64 {}(i8* {}, i8* {})\n  store i64 {}, i64* {}\n  br label %{}\n\n",
+                                                        sw, rfn, raw_inst, ap, sw, res_slot, lbl_done
+                                                    ));
+                                                }
+                                                "find" | "indexOf" if !raw_args.is_empty() => {
+                                                    let ap = self.eval_str_ptr(Self::strip_kwarg_prefix(&raw_args[0]), ir, scope_tree, string_constants, temp_counter);
+                                                    let fr = format!("%dynm_fnd_{}", *temp_counter);
+                                                    *temp_counter += 1;
+                                                    if raw_args.len() >= 2 {
+                                                        let st_tv = self.eval_typed(Self::strip_kwarg_prefix(&raw_args[1]), ir, scope_tree, string_constants, temp_counter);
+                                                        let st_64 = self.coerce_to_i64(st_tv, ir, temp_counter);
+                                                        ir.push_str(&format!(
+                                                            "  {} = call i64 @__omni_str_find_from(i8* {}, i8* {}, i64 {})\n  store i64 {}, i64* {}\n  br label %{}\n\n",
+                                                            fr, raw_inst, ap, st_64, fr, res_slot, lbl_done
+                                                        ));
+                                                    } else {
+                                                        ir.push_str(&format!(
+                                                            "  {} = call i64 @__omni_str_find(i8* {}, i8* {})\n  store i64 {}, i64* {}\n  br label %{}\n\n",
+                                                            fr, raw_inst, ap, fr, res_slot, lbl_done
+                                                        ));
+                                                    }
+                                                }
+                                                "encode" | "decode" => {
+                                                    let s64 = format!("%dynm_enc64_{}", *temp_counter);
+                                                    *temp_counter += 1;
+                                                    ir.push_str(&format!(
+                                                        "  call void @__omni_c_return_ptr(i8* {})\n  {} = ptrtoint i8* {} to i64\n  store i64 {}, i64* {}\n  br label %{}\n\n",
+                                                        raw_inst, s64, raw_inst, s64, res_slot, lbl_done
+                                                    ));
+                                                }
+                                                "partition" | "rpartition" if !raw_args.is_empty() => {
+                                                    let rfn = if method == "rpartition" { "@__omni_str_rpartition" } else { "@__omni_str_partition" };
+                                                    let ap = self.eval_str_ptr(Self::strip_kwarg_prefix(&raw_args[0]), ir, scope_tree, string_constants, temp_counter);
+                                                    let pr = format!("%dynm_part_{}", *temp_counter);
+                                                    let p64 = format!("%dynm_part64_{}", *temp_counter);
+                                                    *temp_counter += 1;
+                                                    ir.push_str(&format!(
+                                                        "  {} = call i8* {}(i8* {}, i8* {})\n  call void @__omni_c_return_ptr(i8* {})\n  {} = ptrtoint i8* {} to i64\n  store i64 {}, i64* {}\n  br label %{}\n\n",
+                                                        pr, rfn, raw_inst, ap, pr, p64, pr, p64, res_slot, lbl_done
+                                                    ));
+                                                }
+                                                "split" => {
+                                                    let ap = if raw_args.is_empty() {
+                                                        "null".to_string()
+                                                    } else {
+                                                        self.eval_str_ptr(Self::strip_kwarg_prefix(&raw_args[0]), ir, scope_tree, string_constants, temp_counter)
+                                                    };
+                                                    let sp = format!("%dynm_spl_{}", *temp_counter);
+                                                    let s64 = format!("%dynm_spl64_{}", *temp_counter);
+                                                    *temp_counter += 1;
+                                                    ir.push_str(&format!(
+                                                        "  {} = call i8* @__omni_str_split(i8* {}, i8* {})\n  call void @__omni_c_return_ptr(i8* {})\n  {} = ptrtoint i8* {} to i64\n  store i64 {}, i64* {}\n  br label %{}\n\n",
+                                                        sp, raw_inst, ap, sp, s64, sp, s64, res_slot, lbl_done
+                                                    ));
+                                                }
+                                                "replace" if raw_args.len() >= 2 => {
+                                                    let old_p = self.eval_str_ptr(Self::strip_kwarg_prefix(&raw_args[0]), ir, scope_tree, string_constants, temp_counter);
+                                                    let new_p = self.eval_str_ptr(Self::strip_kwarg_prefix(&raw_args[1]), ir, scope_tree, string_constants, temp_counter);
+                                                    let rr = format!("%dynm_rep_{}", *temp_counter);
+                                                    let r64 = format!("%dynm_rep64_{}", *temp_counter);
+                                                    *temp_counter += 1;
+                                                    ir.push_str(&format!(
+                                                        "  {} = call i8* @__omni_str_replace(i8* {}, i8* {}, i8* {})\n  call void @__omni_c_return_ptr(i8* {})\n  {} = ptrtoint i8* {} to i64\n  store i64 {}, i64* {}\n  br label %{}\n\n",
+                                                        rr, raw_inst, old_p, new_p, rr, r64, rr, r64, res_slot, lbl_done
+                                                    ));
+                                                }
+                                                "isascii" | "is_ascii" => {
+                                                    let ar = format!("%dynm_asc_{}", *temp_counter);
+                                                    *temp_counter += 1;
+                                                    ir.push_str(&format!(
+                                                        "  {} = call i64 @__omni_str_isascii(i8* {})\n  store i64 {}, i64* {}\n  br label %{}\n\n",
+                                                        ar, raw_inst, ar, res_slot, lbl_done
+                                                    ));
+                                                }
+                                                _ => {
+                                                    ir.push_str(&format!("  br label %{}\n\n", lbl_done));
+                                                }
+                                            }
+                                            ir.push_str(&format!("{}:\n", lbl_chk_obj));
+                                        }
+
+                                        if let Some(first_def) = matching_defs.first() {
+                                            let def_cls = (*first_def).clone();
+                                            let is_obj = format!("%dynm_isobj_{}", dm_id);
+                                            let lbl_obj = format!("dynm_obj_{}", dm_id);
+                                            ir.push_str(&format!(
+                                                "  {} = icmp eq i64 {}, 5\n  br i1 {}, label %{}, label %{}\n\n{}:\n",
+                                                is_obj, pk_reg, is_obj, lbl_obj, lbl_done, lbl_obj
+                                            ));
+                                            let otv = self.emit_method_dispatch(
+                                                None,
+                                                &def_cls,
+                                                method,
+                                                &raw_inst,
+                                                &raw_args,
+                                                true,
+                                                ir,
+                                                scope_tree,
+                                                string_constants,
+                                                temp_counter,
+                                            );
+                                            let obits = self.coerce_to_raw_i64_bits(otv, ir, temp_counter);
+                                            ir.push_str(&format!(
+                                                "  store i64 {}, i64* {}\n  br label %{}\n\n",
+                                                obits, res_slot, lbl_done
+                                            ));
+                                        } else {
+                                            ir.push_str(&format!("  br label %{}\n\n", lbl_done));
+                                        }
+
+                                        let final_ld = format!("%dynm_out_{}", dm_id);
+                                        ir.push_str(&format!(
+                                            "{}:\n  {} = load i64, i64* {}\n",
+                                            lbl_done, final_ld, res_slot
+                                        ));
+                                        return TypedValue { reg: final_ld, ty: IrType::I64 };
+                                    }
+                            } else if let Some(cls_rec) = if scope_tree.class_fields.contains_key(rec)
+                                && !(rec == method && !scope_tree.method_defining_class.contains_key(&(rec.to_string(), method.to_string())))
+                            {
+                                Some(rec)
+                            } else {
+                                rec.rsplit('.')
+                                    .next()
+                                    .map(|s| s.trim())
+                                    .filter(|leaf| scope_tree.class_fields.contains_key(*leaf) && !(*leaf == method && !scope_tree.method_defining_class.contains_key(&(leaf.to_string(), method.to_string()))))
+                            } {
+                                // Static / Base / Module-qualified class method invocation: `ClassName.method(...)` or `mod.ClassName.method(...)`
+                                let def_cls = scope_tree.resolve_defining_class(cls_rec, method);
                                 let (raw_inst, remaining_args) = if !raw_args.is_empty() {
                                     let inst_name = raw_args[0].trim();
                                     if let Some(b) = scope_tree.resolve(inst_name) {
@@ -6070,7 +8682,7 @@ impl<'a> CodeGenerator<'a> {
                                 };
 
                                 return self.emit_method_dispatch(
-                                    Some(rec),
+                                    Some(cls_rec),
                                     &def_cls,
                                     method,
                                     &raw_inst,
@@ -6098,8 +8710,9 @@ impl<'a> CodeGenerator<'a> {
                                     return TypedValue { reg: rnd_res, ty: IrType::I64 };
                                 }
 
+                                let is_flat_module_rec = parts.len() == 2;
                                 let prefixed_fn = format!("{}_{}", rec, method);
-                                if scope_tree.known_functions.contains(method) {
+                                if is_flat_module_rec && scope_tree.known_functions.contains(method) {
                                     let abi_n = scope_tree.fn_abi_arity(method);
                                     let mut arg_regs = self.eval_call_args_with_defaults(
                                         &raw_args,
@@ -6197,6 +8810,35 @@ impl<'a> CodeGenerator<'a> {
                                         ret_reg, method, actual_c_args
                                     ));
                                     return TypedValue { reg: ret_reg, ty: IrType::I64 };
+                                } else if scope_tree.resolve(rec).is_none()
+                                    && (!scope_tree.class_fields.contains_key(rec) || rec == method)
+                                    && scope_tree.class_fields.contains_key(method)
+                                {
+                                    // Module-qualified class constructor: `email.parser.Parser(...)`, `pkg.sub.ClassName(...)`
+                                    let init_pdefs = scope_tree.method_param_defs.get(&(method.to_string(), "__init__".to_string()));
+                                    let mut ctor_args = self.eval_call_args_with_defaults(
+                                        &raw_args,
+                                        init_pdefs,
+                                        6,
+                                        ir,
+                                        scope_tree,
+                                        string_constants,
+                                        temp_counter,
+                                    );
+                                    if init_pdefs.is_none() {
+                                        for slot in ctor_args.iter_mut().skip(raw_args.len()) {
+                                            *slot = "-581005069656919554".to_string();
+                                        }
+                                    }
+                                    let ctor_ret = format!("%mod_ctor_{}", *temp_counter);
+                                    let ctor_sp = format!("%mod_ctor_sp_{}", *temp_counter);
+                                    *temp_counter += 1;
+                                    ir.push_str(&format!(
+                                        "  {} = call i64 @__omni_ctor_{}(i64 {}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {})\n  {} = inttoptr i64 {} to %struct.{}*\n",
+                                        ctor_ret, method, ctor_args[0], ctor_args[1], ctor_args[2], ctor_args[3], ctor_args[4], ctor_args[5],
+                                        ctor_sp, ctor_ret, method
+                                    ));
+                                    return TypedValue { reg: ctor_sp, ty: IrType::StructPtr(method.to_string()) };
                                 } else {
                                     let is_c_eco = scope_tree.c_module_aliases.contains(rec)
                                         || self
@@ -6316,13 +8958,17 @@ impl<'a> CodeGenerator<'a> {
                                 || call_target.contains("lambda")
                                 || call_target.starts_with('|'));
 
-                        if scope_tree.resolve(call_target).is_some() || is_expr_callee {
+                        let is_global_callable = !scope_tree.known_functions.contains(call_target)
+                            && !scope_tree.extern_fns.contains_key(call_target)
+                            && scope_tree.module_globals.contains_key(call_target);
+
+                        if scope_tree.resolve(call_target).is_some() || is_expr_callee || is_global_callable {
                             let fptr_ld = if let Some(binding) = scope_tree.resolve(call_target) {
                                 let ld = format!("%fptr_ld_{}", *temp_counter);
                                 *temp_counter += 1;
                                 if binding.type_hint.starts_with("i8*") {
                                     ir.push_str(&format!("  {} = load i8*, i8** {}\n", ld, binding.llvm_ptr));
-                                } else if binding.type_hint == "i64" {
+                                } else if binding.type_hint == "i64" || binding.type_hint.starts_with("i64 (") {
                                     let ld64 = format!("%fptr_ld64_{}", *temp_counter);
                                     *temp_counter += 1;
                                     ir.push_str(&format!("  {} = load i64, i64* {}\n", ld64, binding.llvm_ptr));
@@ -6478,6 +9124,243 @@ impl<'a> CodeGenerator<'a> {
                             ));
                             let fret = scope_tree.fn_return_types.get(call_target);
                             return Self::apply_return_ir_type(ret_reg, fret, ir, temp_counter);
+                        }
+
+                        if call_target == "bool" && raw_args.len() <= 1 {
+                            if raw_args.is_empty() {
+                                return TypedValue { reg: "0".to_string(), ty: IrType::I64 };
+                            }
+                            let arg_s = Self::strip_kwarg_prefix(&raw_args[0]).trim();
+                            let tv = self.eval_typed(arg_s, ir, scope_tree, string_constants, temp_counter);
+                            let bits = self.coerce_to_raw_i64_bits(tv, ir, temp_counter);
+                            let r = format!("%bool_r_{}", *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!("  {} = call i64 @__omni_is_truthy(i64 {})\n", r, bits));
+                            return TypedValue { reg: r, ty: IrType::I64 };
+                        }
+
+                        if call_target == "hasattr" && raw_args.len() == 2 {
+                            let obj_s = Self::strip_kwarg_prefix(&raw_args[0]).trim();
+                            let attr_s = Self::strip_kwarg_prefix(&raw_args[1]).trim();
+                            let attr_lit = if (attr_s.starts_with('"') && attr_s.ends_with('"') && attr_s.len() >= 2)
+                                || (attr_s.starts_with('\'') && attr_s.ends_with('\'') && attr_s.len() >= 2)
+                            {
+                                Some(&attr_s[1..attr_s.len() - 1])
+                            } else {
+                                None
+                            };
+                            let obj_tv = self.eval_typed(obj_s, ir, scope_tree, string_constants, temp_counter);
+                            let Some(attr) = attr_lit else {
+                                return TypedValue { reg: "0".to_string(), ty: IrType::I64 };
+                            };
+                            let raw_p = self.coerce_to_ptr(obj_tv, ir, temp_counter);
+                            let ha_id = *temp_counter;
+                            *temp_counter += 1;
+                            let res_slot = format!("%hasattr_res_{}", ha_id);
+                            let pk_reg = format!("%hasattr_pk_{}", ha_id);
+                            let lbl_obj = format!("hasattr_obj_{}", ha_id);
+                            let lbl_hit = format!("hasattr_hit_{}", ha_id);
+                            let lbl_done = format!("hasattr_done_{}", ha_id);
+                            ir.push_str(&format!(
+                                "  {} = alloca i64\n  store i64 0, i64* {}\n  {} = call i64 @__omni_ptr_kind(i8* {})\n",
+                                res_slot, res_slot, pk_reg, raw_p
+                            ));
+                            let mut pk_cases: Vec<String> = Vec::new();
+                            if matches!(attr, "append" | "extend" | "pop" | "copy" | "clear" | "insert" | "remove" | "reverse" | "sort" | "index" | "count" | "__iter__" | "__len__" | "__getitem__") {
+                                pk_cases.push(format!("    i64 1, label %{}", lbl_hit));
+                            }
+                            if matches!(attr, "get" | "keys" | "values" | "items" | "pop" | "setdefault" | "update" | "copy" | "clear" | "__iter__" | "__len__" | "__getitem__") {
+                                pk_cases.push(format!("    i64 2, label %{}", lbl_hit));
+                            }
+                            if matches!(attr, "encode" | "decode" | "lower" | "upper" | "strip" | "lstrip" | "rstrip" | "split" | "rsplit" | "join" | "replace" | "find" | "rfind" | "index" | "startswith" | "endswith" | "partition" | "rpartition" | "isascii" | "isdigit" | "isalpha" | "isalnum" | "isspace" | "format" | "__iter__" | "__len__" | "__getitem__") {
+                                pk_cases.push(format!("    i64 6, label %{}", lbl_hit));
+                            }
+                            let mut matching_tids: Vec<u64> = Vec::new();
+                            for (cls_name, &tid) in &scope_tree.class_type_ids {
+                                let has_fld = scope_tree.class_fields.get(cls_name).map(|m| m.contains_key(attr)).unwrap_or(false);
+                                let has_meth = scope_tree.method_defining_class.contains_key(&(cls_name.clone(), attr.to_string()));
+                                let has_prop = scope_tree.class_properties.get(cls_name).map(|s| s.contains(attr)).unwrap_or(false);
+                                if has_fld || has_meth || has_prop {
+                                    matching_tids.push(tid);
+                                }
+                            }
+                            matching_tids.sort();
+                            matching_tids.dedup();
+                            if !matching_tids.is_empty() {
+                                pk_cases.push(format!("    i64 5, label %{}", lbl_obj));
+                            }
+                            ir.push_str(&format!("  switch i64 {}, label %{} [\n", pk_reg, lbl_done));
+                            for c in &pk_cases {
+                                ir.push_str(c);
+                                ir.push('\n');
+                            }
+                            ir.push_str("  ]\n\n");
+                            if !matching_tids.is_empty() {
+                                let tid_reg = format!("%hasattr_tid_{}", ha_id);
+                                ir.push_str(&format!("{}:\n  {} = call i64 @__omni_obj_get_type(i8* {})\n  switch i64 {}, label %{} [\n", lbl_obj, tid_reg, raw_p, tid_reg, lbl_done));
+                                for tid in &matching_tids {
+                                    ir.push_str(&format!("    i64 {}, label %{}\n", tid, lbl_hit));
+                                }
+                                ir.push_str("  ]\n\n");
+                            }
+                            ir.push_str(&format!("{}:\n  store i64 1, i64* {}\n  br label %{}\n\n{}:\n", lbl_hit, res_slot, lbl_done, lbl_done));
+                            let out_reg = format!("%hasattr_out_{}", ha_id);
+                            ir.push_str(&format!("  {} = load i64, i64* {}\n", out_reg, res_slot));
+                            return TypedValue { reg: out_reg, ty: IrType::I64 };
+                        }
+
+                        if call_target == "getattr" && (raw_args.len() == 2 || raw_args.len() == 3) {
+                            let obj_s = Self::strip_kwarg_prefix(&raw_args[0]).trim();
+                            let attr_s = Self::strip_kwarg_prefix(&raw_args[1]).trim();
+                            let attr_lit = if (attr_s.starts_with('"') && attr_s.ends_with('"') && attr_s.len() >= 2)
+                                || (attr_s.starts_with('\'') && attr_s.ends_with('\'') && attr_s.len() >= 2)
+                            {
+                                Some(&attr_s[1..attr_s.len() - 1])
+                            } else {
+                                None
+                            };
+                            let obj_tv = self.eval_typed(obj_s, ir, scope_tree, string_constants, temp_counter);
+                            let def_bits = if raw_args.len() == 3 {
+                                let dtv = self.eval_typed(Self::strip_kwarg_prefix(&raw_args[2]).trim(), ir, scope_tree, string_constants, temp_counter);
+                                self.coerce_to_raw_i64_bits(dtv, ir, temp_counter)
+                            } else {
+                                OMNI_NULL_SENTINEL.to_string()
+                            };
+                            let Some(attr) = attr_lit else {
+                                return TypedValue { reg: def_bits, ty: IrType::I64 };
+                            };
+                            let raw_p = self.coerce_to_ptr(obj_tv, ir, temp_counter);
+                            let ga_id = *temp_counter;
+                            *temp_counter += 1;
+                            let res_slot = format!("%getattr_res_{}", ga_id);
+                            let pk_reg = format!("%getattr_pk_{}", ga_id);
+                            let is_obj = format!("%getattr_isobj_{}", ga_id);
+                            let lbl_obj = format!("getattr_obj_{}", ga_id);
+                            let lbl_done = format!("getattr_done_{}", ga_id);
+                            ir.push_str(&format!(
+                                "  {} = alloca i64\n  store i64 {}, i64* {}\n",
+                                res_slot, def_bits, res_slot
+                            ));
+                            // Collect all classes that define property, field, or method `attr`.
+                            enum GaKind { Prop(String), Field(usize, bool), Method(String) }
+                            let mut cases: Vec<(u64, String, GaKind)> = Vec::new();
+                            let mut cls_names: Vec<String> = scope_tree.class_type_ids.keys().cloned().collect();
+                            cls_names.sort();
+                            for cls_name in cls_names {
+                                let tid = scope_tree.class_type_ids[&cls_name];
+                                let is_prop = scope_tree.class_properties.get(&cls_name).map(|s| s.contains(attr)).unwrap_or(false);
+                                if is_prop {
+                                    let def_cls = scope_tree.resolve_defining_class(&cls_name, attr);
+                                    cases.push((tid, cls_name, GaKind::Prop(def_cls)));
+                                } else if let Some(&f_idx) = scope_tree.class_fields.get(&cls_name).and_then(|m| m.get(attr)) {
+                                    let is_flt = scope_tree
+                                        .class_field_types
+                                        .get(&cls_name)
+                                        .and_then(|m| m.get(attr))
+                                        .map(|t| t == "f64" || t == "double" || t == "float")
+                                        .unwrap_or(false);
+                                    cases.push((tid, cls_name, GaKind::Field(f_idx, is_flt)));
+                                } else if let Some(def_cls) = scope_tree.method_defining_class.get(&(cls_name.clone(), attr.to_string())) {
+                                    cases.push((tid, cls_name, GaKind::Method(def_cls.clone())));
+                                }
+                            }
+                            if !cases.is_empty() {
+                                let tid_reg = format!("%getattr_tid_{}", ga_id);
+                                ir.push_str(&format!(
+                                    "  {} = call i64 @__omni_ptr_kind(i8* {})\n  {} = icmp eq i64 {}, 5\n  br i1 {}, label %{}, label %{}\n\n{}:\n  {} = call i64 @__omni_obj_get_type(i8* {})\n  switch i64 {}, label %{} [\n",
+                                    pk_reg, raw_p, is_obj, pk_reg, is_obj, lbl_obj, lbl_done, lbl_obj, tid_reg, raw_p, tid_reg, lbl_done
+                                ));
+                                for (tid, _, _) in &cases {
+                                    ir.push_str(&format!("    i64 {}, label %getattr_c_{}_{}\n", tid, ga_id, tid));
+                                }
+                                ir.push_str("  ]\n\n");
+                                for (tid, cls_name, kind) in &cases {
+                                    ir.push_str(&format!("getattr_c_{}_{}:\n", ga_id, tid));
+                                    match kind {
+                                        GaKind::Prop(def_cls) => {
+                                            let pv = format!("%getattr_prop_{}_{}", ga_id, tid);
+                                            let unset = "-581005069656919554";
+                                            ir.push_str(&format!(
+                                                "  {} = call i64 @__omni_method_{}_{}(i8* {}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {})\n  store i64 {}, i64* {}\n  br label %{}\n\n",
+                                                pv, def_cls, attr, raw_p, unset, unset, unset, unset, unset, pv, res_slot, lbl_done
+                                            ));
+                                        }
+                                        GaKind::Field(f_idx, is_flt) => {
+                                            let bc = format!("%getattr_bc_{}_{}", ga_id, tid);
+                                            let gep = format!("%getattr_gep_{}_{}", ga_id, tid);
+                                            let fv = format!("%getattr_fv_{}_{}", ga_id, tid);
+                                            if *is_flt {
+                                                let fb = format!("%getattr_fb_{}_{}", ga_id, tid);
+                                                ir.push_str(&format!(
+                                                    "  {} = bitcast i8* {} to %struct.{}*\n  {} = getelementptr inbounds %struct.{}, %struct.{}* {}, i32 0, i32 {}\n  {} = load double, double* {}\n  {} = bitcast double {} to i64\n  store i64 {}, i64* {}\n  br label %{}\n\n",
+                                                    bc, raw_p, cls_name, gep, cls_name, cls_name, bc, f_idx, fv, gep, fb, fv, fb, res_slot, lbl_done
+                                                ));
+                                            } else {
+                                                ir.push_str(&format!(
+                                                    "  {} = bitcast i8* {} to %struct.{}*\n  {} = getelementptr inbounds %struct.{}, %struct.{}* {}, i32 0, i32 {}\n  {} = load i64, i64* {}\n  store i64 {}, i64* {}\n  br label %{}\n\n",
+                                                    bc, raw_p, cls_name, gep, cls_name, cls_name, bc, f_idx, fv, gep, fv, res_slot, lbl_done
+                                                ));
+                                            }
+                                        }
+                                        GaKind::Method(def_cls) => {
+                                            let fn_i8 = format!("%getattr_fn_{}_{}", ga_id, tid);
+                                            let clos = format!("%getattr_cl_{}_{}", ga_id, tid);
+                                            let c64 = format!("%getattr_c64_{}_{}", ga_id, tid);
+                                            ir.push_str(&format!(
+                                                "  {} = bitcast i64 (i64, i64, i64, i64, i64, i64, i64)* @__omni_bmethod_{}_{} to i8*\n  {} = call i8* @__omni_closure_create(i8* {}, i8* {})\n  call void @__omni_c_return_ptr(i8* {})\n  {} = ptrtoint i8* {} to i64\n  store i64 {}, i64* {}\n  br label %{}\n\n",
+                                                fn_i8, def_cls, attr, clos, fn_i8, raw_p, clos, c64, clos, c64, res_slot, lbl_done
+                                            ));
+                                        }
+                                    }
+                                }
+                                ir.push_str(&format!("{}:\n", lbl_done));
+                            }
+                            let out_reg = format!("%getattr_out_{}", ga_id);
+                            ir.push_str(&format!("  {} = load i64, i64* {}\n", out_reg, res_slot));
+                            return TypedValue { reg: out_reg, ty: IrType::I64 };
+                        }
+
+                        if call_target == "dict" && raw_args.len() <= 1 && !self.target_triple.starts_with("thumb") {
+                            if raw_args.is_empty() {
+                                let r = format!("%empty_dict_{}", *temp_counter);
+                                *temp_counter += 1;
+                                ir.push_str(&format!("  {} = call i8* @__omni_map_create(i64 8)\n  call void @__omni_c_return_ptr(i8* {})\n", r, r));
+                                return TypedValue { reg: r, ty: IrType::Ptr };
+                            } else {
+                                let arg_s = Self::strip_kwarg_prefix(&raw_args[0]).trim();
+                                let tv = self.eval_typed(arg_s, ir, scope_tree, string_constants, temp_counter);
+                                let p = self.coerce_to_ptr(tv, ir, temp_counter);
+                                let r = format!("%dict_from_p_{}", *temp_counter);
+                                *temp_counter += 1;
+                                ir.push_str(&format!("  {} = call i8* @__omni_dict_from_pairs(i8* {})\n  call void @__omni_c_return_ptr(i8* {})\n", r, p, r));
+                                return TypedValue { reg: r, ty: IrType::Ptr };
+                            }
+                        }
+
+                        if matches!(call_target, "list" | "set" | "tuple" | "frozenset") && raw_args.len() <= 1 {
+                            if raw_args.is_empty() {
+                                let r = format!("%empty_seq_{}", *temp_counter);
+                                *temp_counter += 1;
+                                ir.push_str(&format!("  {} = call i8* @__omni_slice_new(i64 4)\n", r));
+                                ir.push_str(&format!("  call void @__omni_c_return_ptr(i8* {})\n", r));
+                                return TypedValue { reg: r, ty: IrType::Ptr };
+                            } else {
+                                let arg_s = Self::strip_kwarg_prefix(&raw_args[0]).trim();
+                                let tv = self.eval_typed(arg_s, ir, scope_tree, string_constants, temp_counter);
+                                let p = self.coerce_to_ptr(tv, ir, temp_counter);
+                                if Self::is_string_expr(arg_s, scope_tree) {
+                                    let r = format!("%str_chars_{}", *temp_counter);
+                                    *temp_counter += 1;
+                                    ir.push_str(&format!("  {} = call i8* @__omni_str_to_chars(i8* {})\n", r, p));
+                                    ir.push_str(&format!("  call void @__omni_c_return_ptr(i8* {})\n", r));
+                                    return TypedValue { reg: r, ty: IrType::Ptr };
+                                }
+                                let cp = format!("%seq_cpy_{}", *temp_counter);
+                                *temp_counter += 1;
+                                ir.push_str(&format!("  {} = call i8* @__omni_slice_copy(i8* {})\n", cp, p));
+                                ir.push_str(&format!("  call void @__omni_c_return_ptr(i8* {})\n", cp));
+                                return TypedValue { reg: cp, ty: IrType::Ptr };
+                            }
                         }
 
                         let mut arg_regs = Vec::new();
@@ -6687,6 +9570,32 @@ impl<'a> CodeGenerator<'a> {
                 return TypedValue { reg: res_var, ty: IrType::F64 };
             }
 
+            if op == "%" && (ltv.ty == IrType::Ptr || Self::is_string_expr(&left, scope_tree)) {
+                let fmt_p = self.coerce_to_ptr(ltv, ir, temp_counter);
+                let rhs_bits = self.coerce_to_raw_i64_bits(rtv, ir, temp_counter);
+                let res_p = format!("%str_pfmt_{}", *temp_counter);
+                *temp_counter += 1;
+                ir.push_str(&format!(
+                    "  {} = call i8* @__omni_str_percent_fmt(i8* {}, i64 {})\n",
+                    res_p, fmt_p, rhs_bits
+                ));
+                ir.push_str(&format!("  call void @__omni_c_return_ptr(i8* {})\n", res_p));
+                return TypedValue { reg: res_p, ty: IrType::Ptr };
+            }
+
+            if op == "|" && (ltv.ty == IrType::Ptr || rtv.ty == IrType::Ptr) {
+                let lp = self.coerce_to_ptr(ltv, ir, temp_counter);
+                let rp = self.coerce_to_ptr(rtv, ir, temp_counter);
+                let res_u = format!("%set_union_{}", *temp_counter);
+                *temp_counter += 1;
+                ir.push_str(&format!(
+                    "  {} = call i8* @__omni_slice_concat(i8* {}, i8* {})\n",
+                    res_u, lp, rp
+                ));
+                ir.push_str(&format!("  call void @__omni_c_return_ptr(i8* {})\n", res_u));
+                return TypedValue { reg: res_u, ty: IrType::Ptr };
+            }
+
             let left_val = self.coerce_to_i64(ltv, ir, temp_counter);
             let right_val = self.coerce_to_i64(rtv, ir, temp_counter);
 
@@ -6771,7 +9680,7 @@ impl<'a> CodeGenerator<'a> {
                 *temp_counter += 1;
                 ir.push_str(&format!("  {} = load double, double* {}\n", res_var, binding.llvm_ptr));
                 return TypedValue { reg: res_var, ty: IrType::F64 };
-            } else if binding.type_hint == "i64" {
+            } else if binding.type_hint == "i64" || binding.type_hint.starts_with("i64 (") {
                 let res_var = format!("%t64_{}", *temp_counter);
                 *temp_counter += 1;
                 ir.push_str(&format!("  {} = load i64, i64* {}\n", res_var, binding.llvm_ptr));
@@ -6780,18 +9689,12 @@ impl<'a> CodeGenerator<'a> {
                 let loaded = format!("%slice_ptr_{}", *temp_counter);
                 *temp_counter += 1;
                 ir.push_str(&format!("  {} = load i8*, i8** {}\n", loaded, binding.llvm_ptr));
-                let len_res = format!("%len_res_{}", *temp_counter);
-                *temp_counter += 1;
-                ir.push_str(&format!("  {} = call i64 @__omni_slice_len(i8* {})\n", len_res, loaded));
-                return TypedValue { reg: len_res, ty: IrType::I64 };
+                return TypedValue { reg: loaded, ty: IrType::Ptr };
             } else if binding.type_hint.contains("omni_map") {
                 let loaded = format!("%map_ptr_{}", *temp_counter);
                 *temp_counter += 1;
                 ir.push_str(&format!("  {} = load i8*, i8** {}\n", loaded, binding.llvm_ptr));
-                let len_res = format!("%len_res_{}", *temp_counter);
-                *temp_counter += 1;
-                ir.push_str(&format!("  {} = call i64 @__omni_map_len(i8* {})\n", len_res, loaded));
-                return TypedValue { reg: len_res, ty: IrType::I64 };
+                return TypedValue { reg: loaded, ty: IrType::Ptr };
             } else if binding.type_hint.starts_with("%struct.") {
                 let cls_name = binding.type_hint.trim_start_matches("%struct.").trim_end_matches('*');
                 let loaded = format!("%inst_ptr_ld_{}", *temp_counter);
@@ -6821,6 +9724,29 @@ impl<'a> CodeGenerator<'a> {
                 *temp_counter += 1;
                 ir.push_str(&format!("  {} = load i32, i32* {}\n", res_var, binding.llvm_ptr));
                 return TypedValue { reg: res_var, ty: IrType::I32 };
+            }
+        }
+
+        // 6b. Module-level global variable (`@__omni_glob_<name>`) or module-qualified global (`mod.CONST`)
+        if let Some(glob_sym) = scope_tree.module_globals.get(trimmed) {
+            let gld = format!("%glob_ld_{}", *temp_counter);
+            *temp_counter += 1;
+            ir.push_str(&format!("  {} = load i64, i64* {}\n", gld, glob_sym));
+            return TypedValue { reg: gld, ty: IrType::I64 };
+        }
+        if let Some((mod_head, glob_field)) = trimmed.rsplit_once('.') {
+            let mh = mod_head.trim();
+            let gf = glob_field.trim();
+            if !mh.is_empty()
+                && scope_tree.resolve(mh).is_none()
+                && !scope_tree.class_fields.contains_key(mh)
+            {
+                if let Some(glob_sym) = scope_tree.module_globals.get(gf) {
+                    let gld = format!("%glob_qld_{}", *temp_counter);
+                    *temp_counter += 1;
+                    ir.push_str(&format!("  {} = load i64, i64* {}\n", gld, glob_sym));
+                    return TypedValue { reg: gld, ty: IrType::I64 };
+                }
             }
         }
 
@@ -6876,6 +9802,15 @@ impl<'a> CodeGenerator<'a> {
                     ir.push_str(&format!("  call void @__omni_c_return_ptr(i8* {})\n", raw_fptr));
                     return TypedValue { reg: raw_fptr, ty: IrType::Ptr };
                 }
+                if scope_tree.class_fields.contains_key(fn_cand) {
+                    let raw_cptr = format!("%cls_ctor_ptr_{}", *temp_counter);
+                    *temp_counter += 1;
+                    ir.push_str(&format!(
+                        "  {} = bitcast i64 (i64, i64, i64, i64, i64, i64)* @__omni_ctor_{} to i8*\n  call void @__omni_c_return_ptr(i8* {})\n",
+                        raw_cptr, fn_cand, raw_cptr
+                    ));
+                    return TypedValue { reg: raw_cptr, ty: IrType::Ptr };
+                }
             }
         } else if scope_tree.known_functions.contains(trimmed) {
             let abi_n = scope_tree.fn_abi_arity(trimmed);
@@ -6888,6 +9823,14 @@ impl<'a> CodeGenerator<'a> {
             ));
             ir.push_str(&format!("  call void @__omni_c_return_ptr(i8* {})\n", raw_fptr));
             return TypedValue { reg: raw_fptr, ty: IrType::Ptr };
+        } else if scope_tree.class_fields.contains_key(trimmed) {
+            let raw_cptr = format!("%cls_ctor_ptr_{}", *temp_counter);
+            *temp_counter += 1;
+            ir.push_str(&format!(
+                "  {} = bitcast i64 (i64, i64, i64, i64, i64, i64)* @__omni_ctor_{} to i8*\n  call void @__omni_c_return_ptr(i8* {})\n",
+                raw_cptr, trimmed, raw_cptr
+            ));
+            return TypedValue { reg: raw_cptr, ty: IrType::Ptr };
         }
 
         // Mid-Expression LLM Escalation Gate for non-trivial unrecognized polyglot sub-expressions
@@ -7056,6 +9999,27 @@ impl<'a> CodeGenerator<'a> {
                 {
                     let left_raw = lhs.slice(src_cond);
                     let right_raw = rhs.slice(src_cond);
+                    // Python chained comparisons: `a op1 b op2 c` -> `(a op1 b) and (b op2 c)`
+                    if let ExprAst::Binary { op: ref inner_op, rhs: ref inner_rhs, .. } = lhs.node {
+                        if matches!(
+                            inner_op.as_str(),
+                            "==" | "!=" | "===" | "!==" | "~=" | "<" | "<=" | ">" | ">=" | "is" | "is not"
+                        ) {
+                            let mid_raw = inner_rhs.slice(src_cond);
+                            let c1 = self.eval_cond(left_raw, ir, scope_tree, string_constants, temp_counter);
+                            let c2 = self.eval_cond(
+                                &format!("({}) {} ({})", mid_raw, op, right_raw),
+                                ir,
+                                scope_tree,
+                                string_constants,
+                                temp_counter,
+                            );
+                            let chain_and = format!("%chain_cmp_{}", *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!("  {} = and i1 {}, {}\n", chain_and, c1, c2));
+                            return chain_and;
+                        }
+                    }
                     let norm_op = match op.as_str() {
                         "is" => "==",
                         "is not" => "!=",
@@ -7374,34 +10338,31 @@ impl<'a> CodeGenerator<'a> {
                 ));
             }
             IrType::Ptr => {
-                if Self::is_string_expr(trimmed, scope_tree) {
-                    let slen = format!("%str_tlen_{}", *temp_counter);
-                    *temp_counter += 1;
-                    ir.push_str(&format!(
-                        "  {} = call i64 @__omni_str_len(i8* {})\n  {} = icmp ne i64 {}, 0\n",
-                        slen, tv.reg, cond_var, slen
-                    ));
-                } else {
-                    ir.push_str(&format!("  {} = icmp ne i8* {}, null\n", cond_var, tv.reg));
-                }
+                let p_i64 = format!("%tr_pi64_{}", *temp_counter);
+                let ti = format!("%tr_ti_{}", *temp_counter);
+                *temp_counter += 1;
+                ir.push_str(&format!(
+                    "  {} = ptrtoint i8* {} to i64\n  {} = call i64 @__omni_is_truthy(i64 {})\n  {} = icmp ne i64 {}, 0\n",
+                    p_i64, tv.reg, ti, p_i64, cond_var, ti
+                ));
             }
             IrType::StructPtr(cls) => {
+                let p_i64 = format!("%tr_spi64_{}", *temp_counter);
+                let ti = format!("%tr_sti_{}", *temp_counter);
+                *temp_counter += 1;
                 ir.push_str(&format!(
-                    "  {} = icmp ne %struct.{}* {}, null\n",
-                    cond_var, cls, tv.reg
+                    "  {} = ptrtoint %struct.{}* {} to i64\n  {} = call i64 @__omni_is_truthy(i64 {})\n  {} = icmp ne i64 {}, 0\n",
+                    p_i64, cls, tv.reg, ti, p_i64, cond_var, ti
                 ));
             }
             IrType::I1 => return tv.reg,
             _ => {
                 let v64 = self.coerce_to_i64(tv, ir, temp_counter);
-                let nz = format!("%tr_nz_{}", *temp_counter);
-                let nn = format!("%tr_nn_{}", *temp_counter);
-                let nu = format!("%tr_nu_{}", *temp_counter);
-                let n1 = format!("%tr_n1_{}", *temp_counter);
-                *temp_counter += 4;
+                let ti = format!("%tr_ti_{}", *temp_counter);
+                *temp_counter += 1;
                 ir.push_str(&format!(
-                    "  {} = icmp ne i64 {}, 0\n  {} = icmp ne i64 {}, {}\n  {} = icmp ne i64 {}, {}\n  {} = and i1 {}, {}\n  {} = and i1 {}, {}\n",
-                    nz, v64, nn, v64, OMNI_NULL_SENTINEL, nu, v64, OMNI_UNSET_SENTINEL, n1, nz, nn, cond_var, n1, nu
+                    "  {} = call i64 @__omni_is_truthy(i64 {})\n  {} = icmp ne i64 {}, 0\n",
+                    ti, v64, cond_var, ti
                 ));
             }
         }
@@ -7525,6 +10486,17 @@ impl<'a> CodeGenerator<'a> {
         temp_counter: &mut usize,
     ) {
         let arg_trim = arg_expr.trim();
+        if let Some(b) = scope_tree.resolve(arg_trim) {
+            if let Some(rest) = b.type_hint.strip_prefix("i64 (omni_elem_ref:") {
+                if let Some((src_reg, idx_reg)) = rest.trim_end_matches(')').split_once(':') {
+                    ir.push_str(&format!(
+                        "  call void @__omni_slice_print_at(i8* {}, i64 {})\n",
+                        src_reg, idx_reg
+                    ));
+                    return;
+                }
+            }
+        }
         if Self::is_string_expr(arg_trim, scope_tree)
             || scope_tree
                 .resolve(arg_trim)
@@ -7551,10 +10523,91 @@ impl<'a> CodeGenerator<'a> {
             IrType::Ptr => {
                 ir.push_str(&format!("  call void @{}(i8* {})\n", print_fn, tv.reg));
             }
+            IrType::StructPtr(ref cls) => {
+                if let Some(def_cls) = scope_tree
+                    .method_defining_class
+                    .get(&(cls.clone(), "__str__".to_string()))
+                    .cloned()
+                {
+                    let mangled = format!("{}_{}", def_cls, "__str__");
+                    let self_i8 = format!("%str_self_{}", *temp_counter);
+                    *temp_counter += 1;
+                    let ret_i64 = format!("%str_ret_{}", *temp_counter);
+                    *temp_counter += 1;
+                    let abi_n = scope_tree.fn_abi_arity(&mangled).max(1);
+                    let mut args_ir = vec![format!("i8* {}", self_i8)];
+                    for _ in 1..abi_n {
+                        args_ir.push(format!("i64 {}", OMNI_UNSET_SENTINEL));
+                    }
+                    ir.push_str(&format!(
+                        "  call void @__omni_c_return_ptr(i8* null)\n  {} = bitcast %struct.{}* {} to i8*\n  {} = call i64 @__omni_method_{}({})\n",
+                        self_i8, cls, tv.reg, ret_i64, mangled, args_ir.join(", ")
+                    ));
+                    let str_tv = Self::apply_return_ir_type(ret_i64, Some(&IrType::Ptr), ir, temp_counter);
+                    ir.push_str(&format!("  call void @{}(i8* {})\n", print_fn, str_tv.reg));
+                } else if let Some((cn, clen)) = Self::find_string_constant(string_constants, cls) {
+                    let g = format!("%cls_str_{}", *temp_counter);
+                    *temp_counter += 1;
+                    ir.push_str(&format!(
+                        "  {} = getelementptr inbounds [{} x i8], [{} x i8]* {}, i64 0, i64 0\n  call void @{}(i8* {})\n",
+                        g, clen, clen, cn, print_fn, g
+                    ));
+                } else {
+                    let v64 = self.coerce_to_i64(tv, ir, temp_counter);
+                    ir.push_str(&format!("  call void @__omni_print_int(i64 {})\n", v64));
+                }
+            }
             _ => {
                 let v64 = self.coerce_to_i64(tv, ir, temp_counter);
                 if print_fn == "__omni_print_str" {
-                    ir.push_str(&format!("  call void @__omni_print_int(i64 {})\n", v64));
+                    let mut repr_defs: Vec<&String> = scope_tree
+                        .method_defining_class
+                        .iter()
+                        .filter_map(|((_, m), dc)| if m == "__repr__" { Some(dc) } else { None })
+                        .collect();
+                    repr_defs.sort();
+                    if !repr_defs.is_empty() && !self.target_triple.starts_with("thumb") {
+                        let pr_id = *temp_counter;
+                        *temp_counter += 1;
+                        let vp = format!("%pr_p_{}", pr_id);
+                        let pk = format!("%pr_pk_{}", pr_id);
+                        let is_obj = format!("%pr_isobj_{}", pr_id);
+                        let lbl_obj = format!("pr_obj_{}", pr_id);
+                        let lbl_int = format!("pr_int_{}", pr_id);
+                        let lbl_done = format!("pr_done_{}", pr_id);
+                        ir.push_str(&format!(
+                            "  {} = inttoptr i64 {} to i8*\n  {} = call i64 @__omni_ptr_kind(i8* {})\n  {} = icmp eq i64 {}, 5\n  br i1 {}, label %{}, label %{}\n\n{}:\n",
+                            vp, v64, pk, vp, is_obj, pk, is_obj, lbl_obj, lbl_int, lbl_obj
+                        ));
+                        let rtv = self.emit_method_dispatch(
+                            None,
+                            repr_defs[0],
+                            "__repr__",
+                            &vp,
+                            &[],
+                            true,
+                            ir,
+                            scope_tree,
+                            string_constants,
+                            temp_counter,
+                        );
+                        let rp = self.coerce_to_ptr(rtv, ir, temp_counter);
+                        let rpk = format!("%pr_rpk_{}", pr_id);
+                        let lbl_str = format!("pr_str_{}", pr_id);
+                        let lbl_map = format!("pr_map_{}", pr_id);
+                        let lbl_sl = format!("pr_sl_{}", pr_id);
+                        ir.push_str(&format!(
+                            "  {} = call i64 @__omni_ptr_kind(i8* {})\n  switch i64 {}, label %{} [\n    i64 6, label %{}\n    i64 2, label %{}\n    i64 1, label %{}\n  ]\n\n{}:\n  call void @__omni_print_str(i8* {})\n  br label %{}\n\n{}:\n  call void @__omni_map_print(i8* {})\n  br label %{}\n\n{}:\n  call void @__omni_slice_print(i8* {})\n  br label %{}\n\n{}:\n  call void @__omni_print_int(i64 {})\n  br label %{}\n\n{}:\n",
+                            rpk, rp, rpk, lbl_int, lbl_str, lbl_map, lbl_sl,
+                            lbl_str, rp, lbl_done,
+                            lbl_map, rp, lbl_done,
+                            lbl_sl, rp, lbl_done,
+                            lbl_int, v64, lbl_done,
+                            lbl_done
+                        ));
+                    } else {
+                        ir.push_str(&format!("  call void @__omni_print_int(i64 {})\n", v64));
+                    }
                 } else {
                     let istr = format!("%print_istr_{}", *temp_counter);
                     *temp_counter += 1;
@@ -7596,13 +10649,17 @@ impl<'a> CodeGenerator<'a> {
                     idiom: _,
                     is_scoped_decl,
                 } => {
+                    for _assign_once in 0..1 {
                     let trimmed_expr = expr.trim();
 
                     // Dotted or implicit self field assignment: `self.x = expr`, `current.next = expr`, or `root = expr`
                     let (eff_rec, eff_fld) = if target.contains('.') {
                         let parts: Vec<&str> = target.split('.').collect();
                         (parts[0].trim(), parts[1].trim())
-                    } else if !*is_scoped_decl && scope_tree.resolve(target).is_none() {
+                    } else if !*is_scoped_decl
+                        && scope_tree.resolve(target).is_none()
+                        && !trimmed_expr.contains("self.")
+                    {
                         if let Some(self_b) = scope_tree.resolve("self") {
                             if self_b.type_hint.starts_with("%struct.") {
                                 let cls_name = self_b.type_hint.trim_start_matches("%struct.").trim_end_matches('*');
@@ -7649,11 +10706,17 @@ impl<'a> CodeGenerator<'a> {
                                             ft_map.entry(syn_fld.to_string()).or_insert_with(|| format!("%struct.{}*", s_cls));
                                         }
                                         let ld_inst = format!("%inst_ptr_ld_{}", *temp_counter);
-                                        *temp_counter += 1;
-                                        ir.push_str(&format!("  {} = load %struct.{}*, %struct.{}** {}\n", ld_inst, s_cls, s_cls, src_b.llvm_ptr));
+                                        let ret_i8 = format!("%fld_store_i8_{}", *temp_counter);
+                                        let ret_ok = format!("%fld_store_ret_{}", *temp_counter);
                                         let ptr64 = format!("%ptr_i64_{}", *temp_counter);
                                         *temp_counter += 1;
-                                        ir.push_str(&format!("  {} = ptrtoint %struct.{}* {} to i64\n", ptr64, s_cls, ld_inst));
+                                        ir.push_str(&format!(
+                                            "  {} = load %struct.{}*, %struct.{}** {}\n  {} = bitcast %struct.{}* {} to i8*\n  {} = call i8* @__omni_rc_retain(i8* {})\n  {} = ptrtoint i8* {} to i64\n",
+                                            ld_inst, s_cls, s_cls, src_b.llvm_ptr,
+                                            ret_i8, s_cls, ld_inst,
+                                            ret_ok, ret_i8,
+                                            ptr64, ret_ok
+                                        ));
                                         ptr64
                                     } else if is_field_access {
                                         let parts: Vec<&str> = trimmed_expr.split('.').collect();
@@ -7682,6 +10745,8 @@ impl<'a> CodeGenerator<'a> {
                                             self.coerce_to_raw_i64_bits(tv, ir, temp_counter)
                                         }
                                     } else if scope_tree.resolve(trimmed_expr).is_none()
+                                        && trimmed_expr != syn_fld
+                                        && !scope_tree.module_globals.contains_key(trimmed_expr)
                                         && scope_tree
                                             .resolve("self")
                                             .map(|b| {
@@ -7704,7 +10769,17 @@ impl<'a> CodeGenerator<'a> {
                                         ir.push_str(&format!("  {} = load i64, i64* {}\n", ld64, gep_src));
                                         ld64
                                     } else if is_null_literal(trimmed_expr) {
-                                        "0".to_string()
+                                        let is_struct_ptr_field = scope_tree
+                                            .class_field_types
+                                            .get(cls_name)
+                                            .and_then(|m| m.get(syn_fld))
+                                            .map(|ft| ft.starts_with("%struct."))
+                                            .unwrap_or(false);
+                                        if is_struct_ptr_field {
+                                            "0".to_string()
+                                        } else {
+                                            OMNI_NULL_SENTINEL.to_string()
+                                        }
                                     } else if is_str_binding {
                                         let src_b = scope_tree.resolve(trimmed_expr).cloned().unwrap();
                                         if let Some(ft_map) = scope_tree.class_field_types.get_mut(cls_name) {
@@ -7817,7 +10892,7 @@ impl<'a> CodeGenerator<'a> {
                             && !trimmed_expr.ends_with('}')
                         {
                             let elem_ty = format!("%struct.{}*", struct_cls);
-                            let alloca_ptr = if *is_scoped_decl || scope_tree.resolve(target).is_none() {
+                            let (alloca_ptr, deferred_old_release): (String, Option<String>) = if *is_scoped_decl || scope_tree.resolve(target).is_none() {
                                 let ptr = format!("%var_{}_{}", target, *temp_counter);
                                 *temp_counter += 1;
                                 ir.push_str(&format!("  {} = alloca %struct.{}*\n", ptr, struct_cls));
@@ -7834,17 +10909,17 @@ impl<'a> CodeGenerator<'a> {
                                         is_scoped: *is_scoped_decl,
                                     },
                                 );
-                                ptr
+                                (ptr, None)
                             } else {
                                 let existing_p = scope_tree.resolve(target).unwrap().llvm_ptr.clone();
                                 let old_ld = format!("%old_s_ld_{}", *temp_counter);
                                 let old_i8 = format!("%old_s_i8_{}", *temp_counter);
                                 *temp_counter += 1;
                                 ir.push_str(&format!(
-                                    "  {} = load {}, {}* {}\n  {} = bitcast {} {} to i8*\n  call void @__omni_rc_release(i8* {})\n",
-                                    old_ld, elem_ty, elem_ty, existing_p, old_i8, elem_ty, old_ld, old_i8
+                                    "  {} = load {}, {}* {}\n  {} = bitcast {} {} to i8*\n",
+                                    old_ld, elem_ty, elem_ty, existing_p, old_i8, elem_ty, old_ld
                                 ));
-                                existing_p
+                                (existing_p, Some(old_i8))
                             };
 
                             if is_null_literal(trimmed_expr) {
@@ -7938,6 +11013,9 @@ impl<'a> CodeGenerator<'a> {
                                     ret_p, raw_p, sp, ret_p, struct_cls, struct_cls, sp, struct_cls, alloca_ptr
                                 ));
                             }
+                            if let Some(old_i8) = deferred_old_release {
+                                ir.push_str(&format!("  call void @__omni_rc_release(i8* {})\n", old_i8));
+                            }
                             continue;
                         }
                     }
@@ -7999,6 +11077,27 @@ impl<'a> CodeGenerator<'a> {
                                 );
 
                                 let expected_th = format!("%struct.{}*", cls_name);
+                                if !*is_scoped_decl && scope_tree.is_in_outer_scope(target) {
+                                    if let Some(eb) = scope_tree.resolve(target).cloned() {
+                                        if eb.type_hint == "i64" {
+                                            let p2i = format!("%ctor_p2i_{}", *temp_counter);
+                                            *temp_counter += 1;
+                                            ir.push_str(&format!(
+                                                "  {} = ptrtoint %struct.{}* {} to i64\n  store i64 {}, i64* {}\n",
+                                                p2i, cls_name, inst_alloc, p2i, eb.llvm_ptr
+                                            ));
+                                            continue;
+                                        } else if eb.type_hint.starts_with("i8*") {
+                                            let bc = format!("%ctor_bc8_{}", *temp_counter);
+                                            *temp_counter += 1;
+                                            ir.push_str(&format!(
+                                                "  {} = bitcast %struct.{}* {} to i8*\n  store i8* {}, i8** {}\n",
+                                                bc, cls_name, inst_alloc, bc, eb.llvm_ptr
+                                            ));
+                                            continue;
+                                        }
+                                    }
+                                }
                                 let target_ptr = if let Some(eb) = (!*is_scoped_decl)
                                     .then(|| scope_tree.resolve(target))
                                     .flatten()
@@ -8373,7 +11472,17 @@ impl<'a> CodeGenerator<'a> {
                             import_chain: import_chain.to_vec(),
                         };
 
-                        let synthesized = self.engine.lower_intent(&envelope, temp)?;
+                        if !self.is_user_fn(fn_name)
+                            && !envelope.import_chain.iter().any(|i| i.starts_with("__OMNI_SHORT_CIRCUIT_IR__:"))
+                        {
+                            continue;
+                        }
+                        if !self.is_user_fn(fn_name)
+                        && !envelope.import_chain.iter().any(|i| i.starts_with("__OMNI_SHORT_CIRCUIT_IR__:"))
+                    {
+                        continue;
+                    }
+                    let synthesized = self.engine.lower_intent(&envelope, temp)?;
                         let (dyn_decls, body) = extract_declarations_and_body(&synthesized);
                         advance_ssa_counter_past_body(&body, temp_counter);
                         for d in dyn_decls {
@@ -8492,12 +11601,18 @@ impl<'a> CodeGenerator<'a> {
                             p
                         } else {
                             let existing_p = scope_tree.resolve(target).unwrap().llvm_ptr.clone();
-                            let old_ld = format!("%ref_old_{}", *temp_counter);
-                            *temp_counter += 1;
-                            ir.push_str(&format!(
-                                "  {} = load i8*, i8** {}\n  call void @__omni_rc_release(i8* {})\n",
-                                old_ld, existing_p, old_ld
-                            ));
+                            if !existing_p.starts_with("%param_") {
+                                let rc_id = *temp_counter;
+                                *temp_counter += 1;
+                                let old_ld = format!("%ref_old_{}", rc_id);
+                                let ne_cmp = format!("%ref_ne_{}", rc_id);
+                                let lbl_rel = format!("ref_rel_{}", rc_id);
+                                let lbl_done = format!("ref_done_{}", rc_id);
+                                ir.push_str(&format!(
+                                    "  {} = load i8*, i8** {}\n  {} = icmp ne i8* {}, {}\n  br i1 {}, label %{}, label %{}\n\n{}:\n  call void @__omni_rc_release(i8* {})\n  br label %{}\n\n{}:\n",
+                                    old_ld, existing_p, ne_cmp, old_ld, retained, ne_cmp, lbl_rel, lbl_done, lbl_rel, old_ld, lbl_done, lbl_done
+                                ));
+                            }
                             existing_p
                         };
 
@@ -8508,27 +11623,49 @@ impl<'a> CodeGenerator<'a> {
                         || (trimmed_expr.starts_with('"') && trimmed_expr.ends_with('"'))
                         || (trimmed_expr.starts_with('\'') && trimmed_expr.ends_with('\''))
                     {
-                        let alloca_ptr = if *is_scoped_decl || scope_tree.resolve(target).filter(|b| b.type_hint.starts_with("i8*")).is_none() {
-                            let ptr = format!("%str_var_{}_{}", target, *temp_counter);
-                            *temp_counter += 1;
-                            ir.push_str(&format!("  {} = alloca i8*\n", ptr));
-                            deferred_frees.push(CleanupOp::ReleaseRc(ptr.clone()));
-                            scope_tree.insert(
-                                target.clone(),
-                                SymbolBinding {
-                                    name: target.clone(),
-                                    llvm_ptr: ptr.clone(),
-                                    type_hint: "i8* (string)".to_string(),
-                                    is_scoped: *is_scoped_decl,
-                                },
-                            );
-                            ptr
+                        let str_hint = if Self::is_bytes_expr(trimmed_expr, scope_tree) {
+                            "i8* (bytes)"
                         } else {
-                            scope_tree.resolve(target).unwrap().llvm_ptr.clone()
+                            "i8* (string)"
                         };
-
                         let str_val = self.eval_str_ptr(trimmed_expr, ir, scope_tree, string_constants, temp_counter);
-                        ir.push_str(&format!("  store i8* {}, i8** {}\n", str_val, alloca_ptr));
+                        if !*is_scoped_decl
+                            && scope_tree.is_in_outer_scope(target)
+                            && scope_tree.resolve(target).map(|b| b.type_hint == "i64").unwrap_or(false)
+                        {
+                            let existing_i64_ptr = scope_tree.resolve(target).unwrap().llvm_ptr.clone();
+                            let sp_i64 = format!("%str_outer_i64_{}", *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!(
+                                "  {} = ptrtoint i8* {} to i64\n  store i64 {}, i64* {}\n",
+                                sp_i64, str_val, sp_i64, existing_i64_ptr
+                            ));
+                        } else {
+                            let alloca_ptr = if *is_scoped_decl
+                                || scope_tree
+                                    .resolve(target)
+                                    .filter(|b| b.type_hint == "i8* (string)" || b.type_hint == "i8* (bytes)" || b.type_hint == "i8*")
+                                    .is_none()
+                            {
+                                let ptr = format!("%str_var_{}_{}", target, *temp_counter);
+                                *temp_counter += 1;
+                                ir.push_str(&format!("  {} = alloca i8*\n", ptr));
+                                deferred_frees.push(CleanupOp::ReleaseRc(ptr.clone()));
+                                scope_tree.insert(
+                                    target.clone(),
+                                    SymbolBinding {
+                                        name: target.clone(),
+                                        llvm_ptr: ptr.clone(),
+                                        type_hint: str_hint.to_string(),
+                                        is_scoped: *is_scoped_decl,
+                                    },
+                                );
+                                ptr
+                            } else {
+                                scope_tree.resolve(target).unwrap().llvm_ptr.clone()
+                            };
+                            ir.push_str(&format!("  store i8* {}, i8** {}\n", str_val, alloca_ptr));
+                        }
                     } else {
                         let is_fn_ref = !trimmed_expr.contains('(') && trimmed_expr.rsplit('.').next().map(|s| scope_tree.known_functions.contains(s.trim())).unwrap_or(false);
                         if is_fn_ref && scope_tree.resolve(trimmed_expr).is_none() {
@@ -8581,6 +11718,27 @@ impl<'a> CodeGenerator<'a> {
                             }
                             IrType::StructPtr(ref cls) => {
                                 let expected_th = format!("%struct.{}*", cls);
+                                if !*is_scoped_decl && scope_tree.is_in_outer_scope(target) {
+                                    if let Some(ref eb) = existing_target {
+                                        if eb.type_hint == "i64" {
+                                            let p2i = format!("%sptr_p2i_{}", *temp_counter);
+                                            *temp_counter += 1;
+                                            ir.push_str(&format!(
+                                                "  {} = ptrtoint %struct.{}* {} to i64\n  store i64 {}, i64* {}\n",
+                                                p2i, cls, tv.reg, p2i, eb.llvm_ptr
+                                            ));
+                                            continue;
+                                        } else if eb.type_hint.starts_with("i8*") {
+                                            let bc = format!("%sptr_bc8_{}", *temp_counter);
+                                            *temp_counter += 1;
+                                            ir.push_str(&format!(
+                                                "  {} = bitcast %struct.{}* {} to i8*\n  store i8* {}, i8** {}\n",
+                                                bc, cls, tv.reg, bc, eb.llvm_ptr
+                                            ));
+                                            continue;
+                                        }
+                                    }
+                                }
                                 let alloca_ptr = if let Some(eb) = existing_target.filter(|b| b.type_hint == expected_th) {
                                     eb.llvm_ptr
                                 } else {
@@ -8692,6 +11850,8 @@ impl<'a> CodeGenerator<'a> {
                                         if let Some(sub) = sub_opt {
                                             let h = if is_inner_map { "i8* (omni_map)".to_string() } else { "i8* (omni_slice)".to_string() };
                                             (h, Some(sub))
+                                        } else if Self::is_bytes_expr(trimmed_expr, scope_tree) {
+                                            ("i8* (bytes)".to_string(), None)
                                         } else {
                                             ("i8* (string)".to_string(), None)
                                         }
@@ -8712,13 +11872,32 @@ impl<'a> CodeGenerator<'a> {
                                 if let Some(sub_ty) = nested_elem {
                                     scope_tree.collection_elem_types.insert(target.clone(), sub_ty);
                                 }
+                                if !*is_scoped_decl && scope_tree.is_in_outer_scope(target) {
+                                    if let Some(ref eb) = existing_target {
+                                        if eb.type_hint == "i64" {
+                                            let p2i = format!("%ptr_p2i_{}", *temp_counter);
+                                            *temp_counter += 1;
+                                            ir.push_str(&format!(
+                                                "  {} = ptrtoint i8* {} to i64\n  store i64 {}, i64* {}\n",
+                                                p2i, tv.reg, p2i, eb.llvm_ptr
+                                            ));
+                                            continue;
+                                        }
+                                    }
+                                }
                                 let alloca_ptr = if let Some(eb) = existing_target.filter(|b| b.type_hint.starts_with("i8*")) {
-                                    let old_ld = format!("%ptr_old_{}", *temp_counter);
-                                    *temp_counter += 1;
-                                    ir.push_str(&format!(
-                                        "  {} = load i8*, i8** {}\n  call void @__omni_rc_release(i8* {})\n",
-                                        old_ld, eb.llvm_ptr, old_ld
-                                    ));
+                                    if !eb.llvm_ptr.starts_with("%param_") {
+                                        let rc_id = *temp_counter;
+                                        *temp_counter += 1;
+                                        let old_ld = format!("%ptr_old_{}", rc_id);
+                                        let ne_cmp = format!("%ptr_ne_{}", rc_id);
+                                        let lbl_rel = format!("ptr_rel_{}", rc_id);
+                                        let lbl_done = format!("ptr_done_{}", rc_id);
+                                        ir.push_str(&format!(
+                                            "  {} = load i8*, i8** {}\n  {} = icmp ne i8* {}, {}\n  br i1 {}, label %{}, label %{}\n\n{}:\n  call void @__omni_rc_release(i8* {})\n  br label %{}\n\n{}:\n",
+                                            old_ld, eb.llvm_ptr, ne_cmp, old_ld, tv.reg, ne_cmp, lbl_rel, lbl_done, lbl_rel, old_ld, lbl_done, lbl_done
+                                        ));
+                                    }
                                     eb.llvm_ptr
                                 } else {
                                     let ptr = format!("%ptr_var_{}_{}", target, *temp_counter);
@@ -8787,6 +11966,7 @@ impl<'a> CodeGenerator<'a> {
                                 ir.push_str(&format!("  store i64 {}, i64* {}\n", v64, ptr));
                             }
                         }
+                    }
                     }
                 }
 
@@ -9042,6 +12222,383 @@ impl<'a> CodeGenerator<'a> {
                     let exit_lbl = format!("for_exit_{}", id);
 
                     let count_trim = count.trim();
+
+                    // Universal 2-variable destructuring (`for k, v in d.items():`, `for k, v in list(d.items()):`,
+                    // `for k, v := range m`, `for (const [k, v] of Object.entries(m))`, `for (auto& [k, v] : m)`, `for i, x in enumerate(xs):`)
+                    if let Some((k_var, v_var)) = var.split_once(',') {
+                        let k_var = k_var.trim();
+                        let v_var = v_var.trim();
+                        let unwrapped_iter = count_trim
+                            .strip_prefix("list(")
+                            .or_else(|| count_trim.strip_prefix("tuple("))
+                            .and_then(|s| s.strip_suffix(')'))
+                            .map(|s| s.trim())
+                            .unwrap_or(count_trim);
+                        let enum_inner = unwrapped_iter
+                            .strip_prefix("enumerate(")
+                            .and_then(|s| s.strip_suffix(')'))
+                            .map(|s| s.trim());
+                        let map_entries_inner: Option<&str> = if let Some(inner) = unwrapped_iter
+                            .strip_prefix("Object.entries(")
+                            .and_then(|s| s.strip_suffix(')'))
+                        {
+                            Some(inner.trim())
+                        } else if let Some(rec) = unwrapped_iter.strip_suffix(".items()") {
+                            Some(rec.trim())
+                        } else if let Some(rec) = unwrapped_iter.strip_suffix(".entries()") {
+                            Some(rec.trim())
+                        } else if let Some(rec) = unwrapped_iter.strip_suffix(".iter()") {
+                            Some(rec.trim())
+                        } else if enum_inner.is_none()
+                            && (scope_tree
+                                .resolve(unwrapped_iter)
+                                .map(|b| b.type_hint.contains("omni_map"))
+                                .unwrap_or(false)
+                                || Self::resolve_collection_target_info(unwrapped_iter, scope_tree).0)
+                        {
+                            Some(unwrapped_iter)
+                        } else {
+                            None
+                        };
+
+                        if let Some(map_expr) = map_entries_inner {
+                            let map_ptr = if let Some(mb) = scope_tree.resolve(map_expr).filter(|b| b.type_hint.starts_with("i8*")) {
+                                let ld = format!("%for_map_ld_{}", *temp_counter);
+                                *temp_counter += 1;
+                                ir.push_str(&format!("  {} = load i8*, i8** {}\n", ld, mb.llvm_ptr));
+                                ld
+                            } else {
+                                let mtv = self.eval_typed(map_expr, ir, scope_tree, string_constants, temp_counter);
+                                self.coerce_to_ptr(mtv, ir, temp_counter)
+                            };
+                            let keys_sl = format!("%for_mkeys_{}", *temp_counter);
+                            *temp_counter += 1;
+                            let vals_sl = format!("%for_mvals_{}", *temp_counter);
+                            *temp_counter += 1;
+                            let mlen = format!("%for_mlen_{}", *temp_counter);
+                            *temp_counter += 1;
+                            let mut items_defs: Vec<&String> = scope_tree
+                                .method_defining_class
+                                .iter()
+                                .filter_map(|((_, m), dc)| if m == "items" { Some(dc) } else { None })
+                                .collect();
+                            items_defs.sort();
+                            if !items_defs.is_empty() && !self.target_triple.starts_with("thumb") {
+                                let fi_id = *temp_counter;
+                                *temp_counter += 1;
+                                let kslot = format!("%for_ks_slot_{}", fi_id);
+                                let vslot = format!("%for_vs_slot_{}", fi_id);
+                                let pk = format!("%for_mpk_{}", fi_id);
+                                let is_obj = format!("%for_misobj_{}", fi_id);
+                                let lbl_obj = format!("for_items_obj_{}", fi_id);
+                                let lbl_map = format!("for_items_map_{}", fi_id);
+                                let lbl_done = format!("for_items_done_{}", fi_id);
+                                ir.push_str(&format!(
+                                    "  {} = alloca i8*\n  {} = alloca i8*\n  store i8* null, i8** {}\n  store i8* null, i8** {}\n  {} = call i64 @__omni_ptr_kind(i8* {})\n  {} = icmp eq i64 {}, 5\n  br i1 {}, label %{}, label %{}\n\n{}:\n",
+                                    kslot, vslot, kslot, vslot, pk, map_ptr, is_obj, pk, is_obj, lbl_obj, lbl_map, lbl_obj
+                                ));
+                                let pairs_tv = self.emit_method_dispatch(
+                                    None,
+                                    items_defs[0],
+                                    "items",
+                                    &map_ptr,
+                                    &[],
+                                    true,
+                                    ir,
+                                    scope_tree,
+                                    string_constants,
+                                    temp_counter,
+                                );
+                                let pairs_p = self.coerce_to_ptr(pairs_tv, ir, temp_counter);
+                                ir.push_str(&format!(
+                                    "  %for_pk_{} = call i8* @__omni_pairs_keys(i8* {})\n  %for_pv_{} = call i8* @__omni_pairs_vals(i8* {})\n  store i8* %for_pk_{}, i8** {}\n  store i8* %for_pv_{}, i8** {}\n  br label %{}\n\n{}:\n  %for_mk_{} = call i8* @__omni_map_keys(i8* {})\n  %for_mv_{} = call i8* @__omni_map_values(i8* {})\n  store i8* %for_mk_{}, i8** {}\n  store i8* %for_mv_{}, i8** {}\n  br label %{}\n\n{}:\n  {} = load i8*, i8** {}\n  {} = load i8*, i8** {}\n  {} = call i64 @__omni_slice_len(i8* {})\n",
+                                    fi_id, pairs_p, fi_id, pairs_p, fi_id, kslot, fi_id, vslot, lbl_done,
+                                    lbl_map, fi_id, map_ptr, fi_id, map_ptr, fi_id, kslot, fi_id, vslot, lbl_done,
+                                    lbl_done, keys_sl, kslot, vals_sl, vslot, mlen, keys_sl
+                                ));
+                            } else {
+                                ir.push_str(&format!(
+                                    "  {} = call i8* @__omni_map_keys(i8* {})\n  {} = call i8* @__omni_map_values(i8* {})\n  {} = call i64 @__omni_slice_len(i8* {})\n",
+                                    keys_sl, map_ptr, vals_sl, map_ptr, mlen, keys_sl
+                                ));
+                            }
+
+                            let idx_ptr = format!("%for_idx_{}_{}", id, *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!("  {} = alloca i64\n  store i64 0, i64* {}\n", idx_ptr, idx_ptr));
+
+                            scope_tree.enter_scope();
+                            ir.push_str(&format!("  br label %{}\n\n{}:\n", cond_lbl, cond_lbl));
+                            let curr_val = format!("%curr_{}", id);
+                            let cmp_var = format!("%cmp_{}", id);
+                            ir.push_str(&format!(
+                                "  {} = load i64, i64* {}\n  {} = icmp slt i64 {}, {}\n  br i1 {}, label %{}, label %{}\n\n{}:\n",
+                                curr_val, idx_ptr, cmp_var, curr_val, mlen, cmp_var, body_lbl, exit_lbl, body_lbl
+                            ));
+
+                            let raw_k = format!("%for_mk_raw_{}", *temp_counter);
+                            *temp_counter += 1;
+                            let k_ptr = format!("%for_mk_ptr_{}", *temp_counter);
+                            *temp_counter += 1;
+                            let k_slot = format!("%for_mk_slot_{}_{}", k_var, *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!(
+                                "  {} = call i64 @__omni_slice_get(i8* {}, i64 {})\n  {} = inttoptr i64 {} to i8*\n  {} = alloca i8*\n  store i8* {}, i8** {}\n",
+                                raw_k, keys_sl, curr_val, k_ptr, raw_k, k_slot, k_ptr, k_slot
+                            ));
+                            scope_tree.insert(k_var.to_string(), SymbolBinding {
+                                name: k_var.to_string(),
+                                llvm_ptr: k_slot,
+                                type_hint: "i8* (string)".to_string(),
+                                is_scoped: true,
+                            });
+
+                            let raw_v = format!("%for_mv_raw_{}", *temp_counter);
+                            *temp_counter += 1;
+                            let v_slot = format!("%for_mv_slot_{}_{}", v_var, *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!(
+                                "  {} = call i64 @__omni_slice_get(i8* {}, i64 {})\n  {} = alloca i64\n  store i64 {}, i64* {}\n",
+                                raw_v, vals_sl, curr_val, v_slot, raw_v, v_slot
+                            ));
+                            scope_tree.insert(v_var.to_string(), SymbolBinding {
+                                name: v_var.to_string(),
+                                llvm_ptr: v_slot,
+                                type_hint: format!("i64 (omni_elem_ref:{}:{})", vals_sl, curr_val),
+                                is_scoped: true,
+                            });
+
+                            scope_tree.loop_exit_labels.push(exit_lbl.clone());
+                            scope_tree.loop_cond_labels.push(inc_lbl.clone());
+                            scope_tree.loop_entry_try_depths.push(scope_tree.active_try_depth);
+                            let for_snapshot = deferred_frees.len();
+                            scope_tree.loop_cleanup_marks.push(for_snapshot);
+                            let body_ret = self.lower_statements(
+                                body,
+                                ir,
+                                scope_tree,
+                                deferred_frees,
+                                string_constants,
+                                cur_str_idx,
+                                lbl_counter,
+                                temp_counter,
+                                fn_name,
+                                struct_defs,
+                                temp,
+                                ecosystem_context,
+                                import_chain,
+                                dynamic_declarations,
+                                false,
+                            )?;
+                            scope_tree.loop_cleanup_marks.pop();
+                            scope_tree.loop_exit_labels.pop();
+                            scope_tree.loop_cond_labels.pop();
+                            scope_tree.loop_entry_try_depths.pop();
+                            if !body_ret {
+                                if let Some(tail) = deferred_frees.get(for_snapshot..) {
+                                    Self::emit_cleanups(ir, tail, temp_counter, "For Iteration Exit");
+                                }
+                                ir.push_str(&format!("  br label %{}\n\n", inc_lbl));
+                            }
+                            deferred_frees.truncate(for_snapshot);
+
+                            let load_for_inc = format!("%curr_inc_{}", *temp_counter);
+                            *temp_counter += 1;
+                            let next_val = format!("%next_{}", *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!(
+                                "{}:\n  {} = load i64, i64* {}\n  {} = add i64 {}, 1\n  store i64 {}, i64* {}\n  br label %{}\n\n{}:\n  call void @__omni_rc_release(i8* {})\n  call void @__omni_rc_release(i8* {})\n",
+                                inc_lbl, load_for_inc, idx_ptr, next_val, load_for_inc, next_val, idx_ptr, cond_lbl, exit_lbl, keys_sl, vals_sl
+                            ));
+                            scope_tree.exit_scope();
+                            continue;
+                        } else {
+                            // Indexed enumeration (`for i, x in enumerate(xs):` or Go `for i, x := range xs`)
+                            let seq_expr = enum_inner.unwrap_or(count_trim);
+                            let stv = self.eval_typed(seq_expr, ir, scope_tree, string_constants, temp_counter);
+                            let slice_ld = self.coerce_to_ptr(stv, ir, temp_counter);
+                            let slice_len = format!("%for_elen_{}", *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!("  {} = call i64 @__omni_slice_len(i8* {})\n", slice_len, slice_ld));
+
+                            let idx_ptr = format!("%for_idx_{}_{}", id, *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!("  {} = alloca i64\n  store i64 0, i64* {}\n", idx_ptr, idx_ptr));
+
+                            scope_tree.enter_scope();
+                            ir.push_str(&format!("  br label %{}\n\n{}:\n", cond_lbl, cond_lbl));
+                            let curr_val = format!("%curr_{}", id);
+                            let cmp_var = format!("%cmp_{}", id);
+                            ir.push_str(&format!(
+                                "  {} = load i64, i64* {}\n  {} = icmp slt i64 {}, {}\n  br i1 {}, label %{}, label %{}\n\n{}:\n",
+                                curr_val, idx_ptr, cmp_var, curr_val, slice_len, cmp_var, body_lbl, exit_lbl, body_lbl
+                            ));
+
+                            let k_slot = format!("%for_ei_slot_{}_{}", k_var, *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!("  {} = alloca i64\n  store i64 {}, i64* {}\n", k_slot, curr_val, k_slot));
+                            scope_tree.insert(k_var.to_string(), SymbolBinding {
+                                name: k_var.to_string(),
+                                llvm_ptr: k_slot,
+                                type_hint: "i64".to_string(),
+                                is_scoped: true,
+                            });
+
+                            let raw_v = format!("%for_ev_raw_{}", *temp_counter);
+                            *temp_counter += 1;
+                            let v_slot = format!("%for_ev_slot_{}_{}", v_var, *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!(
+                                "  {} = call i64 @__omni_slice_get(i8* {}, i64 {})\n  {} = alloca i64\n  store i64 {}, i64* {}\n",
+                                raw_v, slice_ld, curr_val, v_slot, raw_v, v_slot
+                            ));
+                            scope_tree.insert(v_var.to_string(), SymbolBinding {
+                                name: v_var.to_string(),
+                                llvm_ptr: v_slot,
+                                type_hint: format!("i64 (omni_elem_ref:{}:{})", slice_ld, curr_val),
+                                is_scoped: true,
+                            });
+
+                            scope_tree.loop_exit_labels.push(exit_lbl.clone());
+                            scope_tree.loop_cond_labels.push(inc_lbl.clone());
+                            scope_tree.loop_entry_try_depths.push(scope_tree.active_try_depth);
+                            let for_snapshot = deferred_frees.len();
+                            scope_tree.loop_cleanup_marks.push(for_snapshot);
+                            let body_ret = self.lower_statements(
+                                body,
+                                ir,
+                                scope_tree,
+                                deferred_frees,
+                                string_constants,
+                                cur_str_idx,
+                                lbl_counter,
+                                temp_counter,
+                                fn_name,
+                                struct_defs,
+                                temp,
+                                ecosystem_context,
+                                import_chain,
+                                dynamic_declarations,
+                                false,
+                            )?;
+                            scope_tree.loop_cleanup_marks.pop();
+                            scope_tree.loop_exit_labels.pop();
+                            scope_tree.loop_cond_labels.pop();
+                            scope_tree.loop_entry_try_depths.pop();
+                            if !body_ret {
+                                if let Some(tail) = deferred_frees.get(for_snapshot..) {
+                                    Self::emit_cleanups(ir, tail, temp_counter, "For Iteration Exit");
+                                }
+                                ir.push_str(&format!("  br label %{}\n\n", inc_lbl));
+                            }
+                            deferred_frees.truncate(for_snapshot);
+
+                            let load_for_inc = format!("%curr_inc_{}", *temp_counter);
+                            *temp_counter += 1;
+                            let next_val = format!("%next_{}", *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!(
+                                "{}:\n  {} = load i64, i64* {}\n  {} = add i64 {}, 1\n  store i64 {}, i64* {}\n  br label %{}\n\n{}:\n",
+                                inc_lbl, load_for_inc, idx_ptr, next_val, load_for_inc, next_val, idx_ptr, cond_lbl, exit_lbl
+                            ));
+                            scope_tree.exit_scope();
+                            continue;
+                        }
+                    }
+
+                    // Single-variable map key iteration (`for k in d:` / `for k := range m`)
+                    if let Some(mb) = scope_tree
+                        .resolve(count_trim)
+                        .filter(|b| b.type_hint.contains("omni_map"))
+                        .cloned()
+                    {
+                        let map_ptr = format!("%for_map_ld_{}", *temp_counter);
+                        *temp_counter += 1;
+                        ir.push_str(&format!("  {} = load i8*, i8** {}\n", map_ptr, mb.llvm_ptr));
+                        let keys_sl = format!("%for_mkeys_{}", *temp_counter);
+                        *temp_counter += 1;
+                        let mlen = format!("%for_mlen_{}", *temp_counter);
+                        *temp_counter += 1;
+                        ir.push_str(&format!(
+                            "  {} = call i8* @__omni_map_keys(i8* {})\n  {} = call i64 @__omni_slice_len(i8* {})\n",
+                            keys_sl, map_ptr, mlen, keys_sl
+                        ));
+
+                        let idx_ptr = format!("%for_idx_{}_{}", id, *temp_counter);
+                        *temp_counter += 1;
+                        ir.push_str(&format!("  {} = alloca i64\n  store i64 0, i64* {}\n", idx_ptr, idx_ptr));
+
+                        scope_tree.enter_scope();
+                        ir.push_str(&format!("  br label %{}\n\n{}:\n", cond_lbl, cond_lbl));
+                        let curr_val = format!("%curr_{}", id);
+                        let cmp_var = format!("%cmp_{}", id);
+                        ir.push_str(&format!(
+                            "  {} = load i64, i64* {}\n  {} = icmp slt i64 {}, {}\n  br i1 {}, label %{}, label %{}\n\n{}:\n",
+                            curr_val, idx_ptr, cmp_var, curr_val, mlen, cmp_var, body_lbl, exit_lbl, body_lbl
+                        ));
+
+                        let raw_k = format!("%for_mk_raw_{}", *temp_counter);
+                        *temp_counter += 1;
+                        let k_ptr = format!("%for_mk_ptr_{}", *temp_counter);
+                        *temp_counter += 1;
+                        let k_slot = format!("%for_mk_slot_{}_{}", var, *temp_counter);
+                        *temp_counter += 1;
+                        ir.push_str(&format!(
+                            "  {} = call i64 @__omni_slice_get(i8* {}, i64 {})\n  {} = inttoptr i64 {} to i8*\n  {} = alloca i8*\n  store i8* {}, i8** {}\n",
+                            raw_k, keys_sl, curr_val, k_ptr, raw_k, k_slot, k_ptr, k_slot
+                        ));
+                        scope_tree.insert(var.clone(), SymbolBinding {
+                            name: var.clone(),
+                            llvm_ptr: k_slot,
+                            type_hint: "i8* (string)".to_string(),
+                            is_scoped: true,
+                        });
+
+                        scope_tree.loop_exit_labels.push(exit_lbl.clone());
+                        scope_tree.loop_cond_labels.push(inc_lbl.clone());
+                        scope_tree.loop_entry_try_depths.push(scope_tree.active_try_depth);
+                        let for_snapshot = deferred_frees.len();
+                        scope_tree.loop_cleanup_marks.push(for_snapshot);
+                        let body_ret = self.lower_statements(
+                            body,
+                            ir,
+                            scope_tree,
+                            deferred_frees,
+                            string_constants,
+                            cur_str_idx,
+                            lbl_counter,
+                            temp_counter,
+                            fn_name,
+                            struct_defs,
+                            temp,
+                            ecosystem_context,
+                            import_chain,
+                            dynamic_declarations,
+                            false,
+                        )?;
+                        scope_tree.loop_cleanup_marks.pop();
+                        scope_tree.loop_exit_labels.pop();
+                        scope_tree.loop_cond_labels.pop();
+                        scope_tree.loop_entry_try_depths.pop();
+                        if !body_ret {
+                            if let Some(tail) = deferred_frees.get(for_snapshot..) {
+                                Self::emit_cleanups(ir, tail, temp_counter, "For Iteration Exit");
+                            }
+                            ir.push_str(&format!("  br label %{}\n\n", inc_lbl));
+                        }
+                        deferred_frees.truncate(for_snapshot);
+
+                        let load_for_inc = format!("%curr_inc_{}", *temp_counter);
+                        *temp_counter += 1;
+                        let next_val = format!("%next_{}", *temp_counter);
+                        *temp_counter += 1;
+                        ir.push_str(&format!(
+                            "{}:\n  {} = load i64, i64* {}\n  {} = add i64 {}, 1\n  store i64 {}, i64* {}\n  br label %{}\n\n{}:\n  call void @__omni_rc_release(i8* {})\n",
+                            inc_lbl, load_for_inc, idx_ptr, next_val, load_for_inc, next_val, idx_ptr, cond_lbl, exit_lbl, keys_sl
+                        ));
+                        scope_tree.exit_scope();
+                        continue;
+                    }
                     let slice_iter_info: Option<(Option<SymbolBinding>, Option<String>)> = if !count_trim.contains("..")
                         && !count_trim.starts_with("len(")
                         && !count_trim.starts_with("range(")
@@ -9051,6 +12608,32 @@ impl<'a> CodeGenerator<'a> {
                             Some((Some(sb), etag))
                         } else if Self::is_string_expr(count_trim, scope_tree) {
                             Some((None, Some("str".to_string())))
+                        } else if count_trim.starts_with('[') && count_trim.ends_with(']') {
+                            let inner = count_trim[1..count_trim.len() - 1].trim();
+                            let inferred = if inner.contains(" for ") && inner.contains(" in ") {
+                                None
+                            } else {
+                                let parts = omni_parser::OmniParser::split_respecting_quotes(inner, ',');
+                                let mut tag: Option<String> = None;
+                                for p in parts {
+                                    let pt = p.trim();
+                                    if pt.is_empty() { continue; }
+                                    let t = if Self::is_string_expr(pt, scope_tree) {
+                                        "i8* (string)".to_string()
+                                    } else if parse_polyglot_f64(pt).is_some() {
+                                        "double".to_string()
+                                    } else {
+                                        "i64".to_string()
+                                    };
+                                    match &tag {
+                                        None => tag = Some(t),
+                                        Some(prev) if prev != &t && prev != "mixed" => tag = Some("mixed".to_string()),
+                                        _ => {}
+                                    }
+                                }
+                                tag
+                            };
+                            Some((None, inferred))
                         } else {
                             let (is_map, etag_opt) = Self::resolve_collection_target_info(count_trim, scope_tree);
                             if !is_map && etag_opt.is_some() {
@@ -9098,6 +12681,18 @@ impl<'a> CodeGenerator<'a> {
                         let raw_elem = format!("%for_raw_elem_{}", *temp_counter);
                         *temp_counter += 1;
                         ir.push_str(&format!("  {} = call i64 @__omni_slice_get(i8* {}, i64 {})\n", raw_elem, slice_ld, curr_val));
+                        if elem_tag.as_deref() == Some("mixed") {
+                            let vptr = format!("%for_mix_{}_{}", var, *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!("  {} = alloca i64\n", vptr));
+                            ir.push_str(&format!("  store i64 {}, i64* {}\n", raw_elem, vptr));
+                            scope_tree.insert(var.clone(), SymbolBinding {
+                                name: var.clone(),
+                                llvm_ptr: vptr,
+                                type_hint: format!("i64 (omni_elem_ref:{}:{})", slice_ld, curr_val),
+                                is_scoped: true,
+                            });
+                        } else {
                         let elem_tv = Self::unpack_raw_elem_bits(raw_elem, elem_tag.as_deref(), ir, temp_counter);
                         match elem_tv.ty {
                             IrType::F64 => {
@@ -9163,6 +12758,7 @@ impl<'a> CodeGenerator<'a> {
                                 });
                             }
                         }
+                        }
 
                         scope_tree.loop_exit_labels.push(exit_lbl.clone());
                         scope_tree.loop_cond_labels.push(inc_lbl.clone());
@@ -9205,6 +12801,165 @@ impl<'a> CodeGenerator<'a> {
                         ir.push_str(&format!("  {} = add i64 {}, 1\n", next_val, load_for_inc));
                         ir.push_str(&format!("  store i64 {}, i64* {}\n", next_val, idx_ptr));
 
+                        scope_tree.exit_scope();
+                        ir.push_str(&format!("  br label %{}\n\n", cond_lbl));
+                        ir.push_str(&format!("{}:\n", exit_lbl));
+                        continue;
+                    }
+
+                    let is_range_syntax = count.contains("..");
+                    let is_plain_int_lit = !is_range_syntax && count.trim().parse::<i64>().is_ok();
+                    if !is_range_syntax && !is_plain_int_lit {
+                        // Universal polymorphic `for var in expr:` lowering for dynamically-typed
+                        // expressions: inspects runtime `@__omni_ptr_kind` once before the loop so
+                        // plain ints run `0..N`, `OmniSlice*` iterates elements, `OmniMap*` iterates
+                        // keys, and non-iterable heap objects / null sentinels run 0 iterations
+                        // (instead of treating a 64-bit heap pointer as a 93-trillion integer limit).
+                        let ltv = self.eval_typed(count.trim(), ir, scope_tree, string_constants, temp_counter);
+                        let lim_raw = self.coerce_to_i64(ltv, ir, temp_counter);
+                        let lim_ptr = format!("%for_dyn_p_{}", *temp_counter);
+                        let pk_reg = format!("%for_dyn_pk_{}", *temp_counter);
+                        let is_int = format!("%for_dyn_isint_{}", *temp_counter);
+                        let not_null = format!("%for_dyn_nn_{}", *temp_counter);
+                        let not_unset = format!("%for_dyn_nu_{}", *temp_counter);
+                        let ok_int_1 = format!("%for_dyn_oki1_{}", *temp_counter);
+                        let ok_int = format!("%for_dyn_oki_{}", *temp_counter);
+                        let is_sl = format!("%for_dyn_issl_{}", *temp_counter);
+                        let is_mp = format!("%for_dyn_ismp_{}", *temp_counter);
+                        let idx_ptr = format!("%for_dyn_idx_{}_{}", id, *temp_counter);
+                        let lim_slot = format!("%for_dyn_lim_{}_{}", id, *temp_counter);
+                        let sl_slot = format!("%for_dyn_sl_{}_{}", id, *temp_counter);
+                        let var_ptr = format!("%var_{}_{}", var, *temp_counter);
+                        *temp_counter += 1;
+
+                        let lbl_int = format!("for_dyn_int_{}", id);
+                        let lbl_chk_sl = format!("for_dyn_chk_sl_{}", id);
+                        let lbl_sl = format!("for_dyn_sl_{}", id);
+                        let lbl_chk_mp = format!("for_dyn_chk_mp_{}", id);
+                        let lbl_mp = format!("for_dyn_mp_{}", id);
+                        let lbl_b_num = format!("for_dyn_bnum_{}", id);
+                        let lbl_b_sl = format!("for_dyn_bsl_{}", id);
+                        let lbl_b_run = format!("for_dyn_brun_{}", id);
+
+                        ir.push_str(&format!(
+                            "  {} = alloca i64\n  store i64 0, i64* {}\n  {} = alloca i64\n  store i64 0, i64* {}\n  {} = alloca i8*\n  store i8* null, i8** {}\n  {} = alloca i64\n  store i64 0, i64* {}\n",
+                            idx_ptr, idx_ptr, lim_slot, lim_slot, sl_slot, sl_slot, var_ptr, var_ptr
+                        ));
+                        ir.push_str(&format!(
+                            "  {} = inttoptr i64 {} to i8*\n  {} = call i64 @__omni_ptr_kind(i8* {})\n  {} = icmp eq i64 {}, 0\n  {} = icmp ne i64 {}, {}\n  {} = icmp ne i64 {}, {}\n  {} = and i1 {}, {}\n  {} = and i1 {}, {}\n  br i1 {}, label %{}, label %{}\n\n",
+                            lim_ptr, lim_raw, pk_reg, lim_ptr,
+                            is_int, pk_reg,
+                            not_null, lim_raw, OMNI_NULL_SENTINEL,
+                            not_unset, lim_raw, OMNI_UNSET_SENTINEL,
+                            ok_int_1, is_int, not_null,
+                            ok_int, ok_int_1, not_unset,
+                            ok_int, lbl_int, lbl_chk_sl
+                        ));
+                        ir.push_str(&format!(
+                            "{}:\n  store i64 {}, i64* {}\n  br label %{}\n\n",
+                            lbl_int, lim_raw, lim_slot, cond_lbl
+                        ));
+                        ir.push_str(&format!(
+                            "{}:\n  {} = icmp eq i64 {}, 1\n  br i1 {}, label %{}, label %{}\n\n",
+                            lbl_chk_sl, is_sl, pk_reg, is_sl, lbl_sl, lbl_chk_mp
+                        ));
+                        let sl_len_r = format!("%for_dyn_sllen_{}", *temp_counter);
+                        let mp_keys_r = format!("%for_dyn_mpk_{}", *temp_counter);
+                        let mp_len_r = format!("%for_dyn_mplen_{}", *temp_counter);
+                        *temp_counter += 1;
+                        ir.push_str(&format!(
+                            "{}:\n  store i8* {}, i8** {}\n  {} = call i64 @__omni_slice_len(i8* {})\n  store i64 {}, i64* {}\n  br label %{}\n\n",
+                            lbl_sl, lim_ptr, sl_slot, sl_len_r, lim_ptr, sl_len_r, lim_slot, cond_lbl
+                        ));
+                        ir.push_str(&format!(
+                            "{}:\n  {} = icmp eq i64 {}, 2\n  br i1 {}, label %{}, label %{}\n\n",
+                            lbl_chk_mp, is_mp, pk_reg, is_mp, lbl_mp, cond_lbl
+                        ));
+                        ir.push_str(&format!(
+                            "{}:\n  {} = call i8* @__omni_map_keys(i8* {})\n  store i8* {}, i8** {}\n  {} = call i64 @__omni_slice_len(i8* {})\n  store i64 {}, i64* {}\n  br label %{}\n\n",
+                            lbl_mp, mp_keys_r, lim_ptr, mp_keys_r, sl_slot, mp_len_r, mp_keys_r, mp_len_r, lim_slot, cond_lbl
+                        ));
+
+                        scope_tree.enter_scope();
+                        scope_tree.insert(
+                            var.clone(),
+                            SymbolBinding {
+                                name: var.clone(),
+                                llvm_ptr: var_ptr.clone(),
+                                type_hint: "i64".to_string(),
+                                is_scoped: true,
+                            },
+                        );
+
+                        ir.push_str(&format!("{}:\n", cond_lbl));
+                        let curr_val = format!("%curr_{}", id);
+                        let lim_ld = format!("%lim_ld_{}", id);
+                        let cmp_var = format!("%cmp_{}", id);
+                        ir.push_str(&format!(
+                            "  {} = load i64, i64* {}\n  {} = load i64, i64* {}\n  {} = icmp slt i64 {}, {}\n  br i1 {}, label %{}, label %{}\n\n",
+                            curr_val, idx_ptr, lim_ld, lim_slot, cmp_var, curr_val, lim_ld, cmp_var, body_lbl, exit_lbl
+                        ));
+
+                        let b_sl_ld = format!("%for_dyn_bslld_{}", *temp_counter);
+                        let b_is_null = format!("%for_dyn_bisn_{}", *temp_counter);
+                        let b_elem = format!("%for_dyn_belem_{}", *temp_counter);
+                        *temp_counter += 1;
+                        ir.push_str(&format!(
+                            "{}:\n  {} = load i8*, i8** {}\n  {} = icmp eq i8* {}, null\n  br i1 {}, label %{}, label %{}\n\n",
+                            body_lbl, b_sl_ld, sl_slot, b_is_null, b_sl_ld, b_is_null, lbl_b_num, lbl_b_sl
+                        ));
+                        ir.push_str(&format!(
+                            "{}:\n  store i64 {}, i64* {}\n  br label %{}\n\n",
+                            lbl_b_num, curr_val, var_ptr, lbl_b_run
+                        ));
+                        ir.push_str(&format!(
+                            "{}:\n  {} = call i64 @__omni_slice_get(i8* {}, i64 {})\n  store i64 {}, i64* {}\n  br label %{}\n\n",
+                            lbl_b_sl, b_elem, b_sl_ld, curr_val, b_elem, var_ptr, lbl_b_run
+                        ));
+                        ir.push_str(&format!("{}:\n", lbl_b_run));
+
+                        scope_tree.loop_exit_labels.push(exit_lbl.clone());
+                        scope_tree.loop_cond_labels.push(inc_lbl.clone());
+                        scope_tree.loop_entry_try_depths.push(scope_tree.active_try_depth);
+                        let for_snapshot = deferred_frees.len();
+                        scope_tree.loop_cleanup_marks.push(for_snapshot);
+                        let body_ret = self.lower_statements(
+                            body,
+                            ir,
+                            scope_tree,
+                            deferred_frees,
+                            string_constants,
+                            cur_str_idx,
+                            lbl_counter,
+                            temp_counter,
+                            fn_name,
+                            struct_defs,
+                            temp,
+                            ecosystem_context,
+                            import_chain,
+                            dynamic_declarations,
+                            false,
+                        )?;
+                        scope_tree.loop_cleanup_marks.pop();
+                        scope_tree.loop_exit_labels.pop();
+                        scope_tree.loop_cond_labels.pop();
+                        scope_tree.loop_entry_try_depths.pop();
+                        if !body_ret {
+                            if let Some(slice) = deferred_frees.get(for_snapshot..) {
+                                Self::emit_cleanups(ir, slice, temp_counter, "For Iteration Exit");
+                            }
+                            ir.push_str(&format!("  br label %{}\n\n", inc_lbl));
+                        }
+                        deferred_frees.truncate(for_snapshot);
+
+                        ir.push_str(&format!("{}:\n", inc_lbl));
+                        let load_for_inc = format!("%curr_inc_{}", *temp_counter);
+                        *temp_counter += 1;
+                        ir.push_str(&format!("  {} = load i64, i64* {}\n", load_for_inc, idx_ptr));
+                        let next_val = format!("%next_{}", *temp_counter);
+                        *temp_counter += 1;
+                        ir.push_str(&format!("  {} = add i64 {}, 1\n", next_val, load_for_inc));
+                        ir.push_str(&format!("  store i64 {}, i64* {}\n", next_val, idx_ptr));
                         scope_tree.exit_scope();
                         ir.push_str(&format!("  br label %{}\n\n", cond_lbl));
                         ir.push_str(&format!("{}:\n", exit_lbl));
@@ -9594,7 +13349,7 @@ impl<'a> CodeGenerator<'a> {
                             trimmed_e
                         };
                         let tuple_parts = omni_parser::OmniParser::split_respecting_quotes(unwrapped_e, ',');
-                        if tuple_parts.len() > 1 {
+                        if tuple_parts.len() > 1 && !(unwrapped_e.contains(" for ") && unwrapped_e.contains(" in ")) {
                             let tup_slice = format!("%ret_tuple_{}", *temp_counter);
                             *temp_counter += 1;
                             ir.push_str(&format!(
@@ -9605,10 +13360,24 @@ impl<'a> CodeGenerator<'a> {
                             for part in &tuple_parts {
                                 let p_trim = part.trim();
                                 let elem_i64 = if is_null_literal(p_trim) {
-                                    "0".to_string()
+                                    OMNI_NULL_SENTINEL.to_string()
                                 } else {
                                     let tv = self.eval_typed(p_trim, ir, scope_tree, string_constants, temp_counter);
-                                    self.coerce_to_raw_i64_bits(tv, ir, temp_counter)
+                                    let is_ptr_ty = matches!(tv.ty, IrType::Ptr | IrType::StructPtr(_));
+                                    let raw = self.coerce_to_raw_i64_bits(tv, ir, temp_counter);
+                                    if is_ptr_ty {
+                                        let id = *temp_counter;
+                                        *temp_counter += 1;
+                                        let cmp = format!("%tup_pnull_{}", id);
+                                        let sel = format!("%tup_psel_{}", id);
+                                        ir.push_str(&format!(
+                                            "  {} = icmp eq i64 {}, 0\n  {} = select i1 {}, i64 {}, i64 {}\n",
+                                            cmp, raw, sel, cmp, OMNI_NULL_SENTINEL, raw
+                                        ));
+                                        sel
+                                    } else {
+                                        raw
+                                    }
                                 };
                                 ir.push_str(&format!(
                                     "  call void @__omni_slice_append(i8* {}, i64 {})\n",
@@ -9679,9 +13448,37 @@ impl<'a> CodeGenerator<'a> {
                             }
                             self.coerce_to_raw_i64_bits(tv, ir, temp_counter)
                         }
+                    } else if let Some(ref gen_p) = scope_tree.generator_out_ptr {
+                        ir.push_str(&format!("  call void @__omni_c_return_ptr(i8* {})\n", gen_p));
+                        let gi = format!("%gen_ret_{}", *temp_counter);
+                        *temp_counter += 1;
+                        ir.push_str(&format!("  {} = ptrtoint i8* {} to i64\n", gi, gen_p));
+                        gi
                     } else {
                         "0".to_string()
                     };
+
+                    // Escape any owned locals referenced in the return expression (e.g. tuple/list/dict returns like `return host_params, pool_kwargs`)
+                    if let Some(e) = expr {
+                        let mut ret_idents = std::collections::HashSet::new();
+                        Self::extract_ident_tokens(e, &mut ret_idents);
+                        let mut escaped_ptrs: std::collections::HashSet<String> = std::collections::HashSet::new();
+                        for id in &ret_idents {
+                            if let Some(b) = scope_tree.resolve(id) {
+                                escaped_ptrs.insert(b.llvm_ptr.clone());
+                            }
+                        }
+                        if !escaped_ptrs.is_empty() {
+                            deferred_frees.retain(|op| match op {
+                                CleanupOp::DestroySlice(p)
+                                | CleanupOp::DestroyMap(p)
+                                | CleanupOp::DestroyChan(p)
+                                | CleanupOp::ReleaseRc(p)
+                                | CleanupOp::FreeHeapPtr { slot_ptr: p, .. } => !escaped_ptrs.contains(p),
+                                _ => true,
+                            });
+                        }
+                    }
 
                     // Drain active fibers/threads BEFORE main destroys local channels/collections (`[C6.5]`)
                     if fn_name == "main" && !self.target_triple.starts_with("thumb") {
@@ -9983,9 +13780,20 @@ impl<'a> CodeGenerator<'a> {
 
                                 ir.push_str(&format!("{}:\n", append_lbl));
                                 let mapped_tv = self.eval_typed(map_expr, ir, scope_tree, string_constants, temp_counter);
-                                inferred_list_elem = Some(Self::infer_elem_tag_from_expr(map_expr, &mapped_tv.ty, scope_tree));
+                                let is_null_res = is_null_literal(map_expr) || mapped_tv.reg == "null";
+                                let mtag = Self::infer_elem_tag_from_expr(map_expr, &mapped_tv.ty, scope_tree);
+                                let mkind: i64 = if is_null_res {
+                                    3
+                                } else if is_string_type_hint(&mtag) || mtag == "str" {
+                                    1
+                                } else if mtag == "double" {
+                                    2
+                                } else {
+                                    0
+                                };
+                                inferred_list_elem = Some(mtag);
                                 let mapped_64 = self.coerce_to_raw_i64_bits(mapped_tv, ir, temp_counter);
-                                ir.push_str(&format!("  call void @__omni_slice_append(i8* {}, i64 {})\n", slice_res, mapped_64));
+                                ir.push_str(&format!("  call void @__omni_slice_append_typed(i8* {}, i64 {}, i64 {})\n", slice_res, mapped_64, mkind));
                                 ir.push_str(&format!("  br label %{}\n\n", inc_lbl));
 
                                 scope_tree.exit_scope();
@@ -10004,13 +13812,32 @@ impl<'a> CodeGenerator<'a> {
                         for elem in elements {
                             let elem_trim = elem.trim();
                             let elem_tv = self.eval_typed(elem_trim, ir, scope_tree, string_constants, temp_counter);
-                            if inferred_list_elem.is_none() {
-                                inferred_list_elem = Some(Self::infer_elem_tag_from_expr(elem_trim, &elem_tv.ty, scope_tree));
+                            let etag = Self::infer_elem_tag_from_expr(elem_trim, &elem_tv.ty, scope_tree);
+                            let ekind: i64 = if is_null_literal(elem_trim) || elem_tv.reg == "null" {
+                                3
+                            } else if is_string_type_hint(&etag) || etag == "str" {
+                                1
+                            } else if etag == "double" {
+                                2
+                            } else {
+                                0
+                            };
+                            match &inferred_list_elem {
+                                None => inferred_list_elem = Some(etag),
+                                Some(prev)
+                                    if prev != &etag
+                                        && prev != "mixed"
+                                        && !prev.starts_with("%struct.")
+                                        && !etag.starts_with("%struct.") =>
+                                {
+                                    inferred_list_elem = Some("mixed".to_string());
+                                }
+                                _ => {}
                             }
                             let val_64 = self.coerce_to_raw_i64_bits(elem_tv, ir, temp_counter);
                             ir.push_str(&format!(
-                                "  call void @__omni_slice_append(i8* {}, i64 {})\n",
-                                slice_res, val_64
+                                "  call void @__omni_slice_append_typed(i8* {}, i64 {}, i64 {})\n",
+                                slice_res, val_64, ekind
                             ));
                         }
                     }
@@ -10019,6 +13846,21 @@ impl<'a> CodeGenerator<'a> {
                     deferred_frees.push(CleanupOp::DestroySlice(ptr.clone()));
 
                     if let Some(etag) = inferred_list_elem {
+                        if etag != "mixed" {
+                            let flag = if is_string_type_hint(&etag) || etag == "str" {
+                                1
+                            } else if etag == "double" {
+                                2
+                            } else {
+                                0
+                            };
+                            if flag != 0 {
+                                ir.push_str(&format!(
+                                    "  call void @__omni_slice_set_flags(i8* {}, i64 {})\n",
+                                    slice_res, flag
+                                ));
+                            }
+                        }
                         scope_tree.collection_elem_types.insert(target.clone(), etag);
                     }
                     scope_tree.insert(
@@ -10058,13 +13900,33 @@ impl<'a> CodeGenerator<'a> {
 
                             let tv = self.eval_typed(expr, ir, scope_tree, string_constants, temp_counter);
                             let etag = Self::infer_elem_tag_from_expr(expr, &tv.ty, scope_tree);
-                            if etag != "i64" || !scope_tree.collection_elem_types.contains_key(target) {
-                                scope_tree.collection_elem_types.insert(target.clone(), etag);
+                            let ekind: i64 = if is_null_literal(expr) || tv.reg == "null" {
+                                3
+                            } else if is_string_type_hint(&etag) || etag == "str" {
+                                1
+                            } else if etag == "double" {
+                                2
+                            } else {
+                                0
+                            };
+                            match scope_tree.collection_elem_types.get(target).cloned() {
+                                None => {
+                                    scope_tree.collection_elem_types.insert(target.clone(), etag);
+                                }
+                                Some(prev)
+                                    if prev != etag
+                                        && prev != "mixed"
+                                        && !prev.starts_with("%struct.")
+                                        && !etag.starts_with("%struct.") =>
+                                {
+                                    scope_tree.collection_elem_types.insert(target.clone(), "mixed".to_string());
+                                }
+                                _ => {}
                             }
                             let val_64 = self.coerce_to_raw_i64_bits(tv, ir, temp_counter);
                             ir.push_str(&format!(
-                                "  call void @__omni_slice_append(i8* {}, i64 {})\n",
-                                slice_loaded, val_64
+                                "  call void @__omni_slice_append_typed(i8* {}, i64 {}, i64 {})\n",
+                                slice_loaded, val_64, ekind
                             ));
                         }
                     }
@@ -10076,22 +13938,47 @@ impl<'a> CodeGenerator<'a> {
                     index_expr,
                     val_expr,
                 } => {
-                    let resolved_col: Option<(String, bool)> = if let Some(binding) = scope_tree.resolve(target).cloned() {
-                        let col_loaded = format!("%col_load_{}", *temp_counter);
-                        *temp_counter += 1;
-                        ir.push_str(&format!("  {} = load i8*, i8** {}\n", col_loaded, binding.llvm_ptr));
-                        Some((col_loaded, binding.type_hint.contains("omni_map")))
-                    } else {
-                        let (is_map, _) = Self::resolve_collection_target_info(target, scope_tree);
-                        let ttv = self.eval_typed(target, ir, scope_tree, string_constants, temp_counter);
-                        if matches!(ttv.ty, IrType::Ptr) {
-                            Some((ttv.reg, is_map))
+                    let resolved_col: Option<(String, Option<bool>)> = if let Some(binding) = scope_tree.resolve(target).cloned() {
+                        if binding.type_hint.starts_with("i8*") {
+                            let col_loaded = format!("%col_load_{}", *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!("  {} = load i8*, i8** {}\n", col_loaded, binding.llvm_ptr));
+                            let known_kind = if binding.type_hint.contains("omni_map") {
+                                Some(true)
+                            } else if binding.type_hint.contains("omni_slice") {
+                                Some(false)
+                            } else {
+                                None
+                            };
+                            Some((col_loaded, known_kind))
+                        } else if binding.type_hint == "i64" || binding.type_hint.starts_with("i64 (") {
+                            let ld64 = format!("%col_ld64_{}", *temp_counter);
+                            let col_loaded = format!("%col_i2p_{}", *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!(
+                                "  {} = load i64, i64* {}\n  {} = inttoptr i64 {} to i8*\n",
+                                ld64, binding.llvm_ptr, col_loaded, ld64
+                            ));
+                            Some((col_loaded, None))
                         } else {
                             None
                         }
+                    } else {
+                        let (is_map, sub_opt) = Self::resolve_collection_target_info(target, scope_tree);
+                        let ttv = self.eval_typed(target, ir, scope_tree, string_constants, temp_counter);
+                        match ttv.ty {
+                            IrType::Ptr => Some((ttv.reg, if sub_opt.is_some() { Some(is_map) } else { None })),
+                            IrType::I64 => {
+                                let col_p = format!("%col_fld_p_{}", *temp_counter);
+                                *temp_counter += 1;
+                                ir.push_str(&format!("  {} = inttoptr i64 {} to i8*\n", col_p, ttv.reg));
+                                Some((col_p, None))
+                            }
+                            _ => None,
+                        }
                     };
 
-                    if let Some((col_loaded, is_map_target)) = resolved_col {
+                    if let Some((col_loaded, known_is_map)) = resolved_col {
                         let vtv = self.eval_typed(val_expr, ir, scope_tree, string_constants, temp_counter);
                         let val_etag = Self::infer_elem_tag_from_expr(val_expr, &vtv.ty, scope_tree);
                         let val_kind = Self::elem_tag_to_map_kind(&val_etag);
@@ -10102,7 +13989,7 @@ impl<'a> CodeGenerator<'a> {
                         }
                         let val_64 = self.coerce_to_raw_i64_bits(vtv, ir, temp_counter);
 
-                        if is_map_target {
+                        if known_is_map == Some(true) {
                             let trimmed_idx = index_expr.trim();
                             if (trimmed_idx.starts_with('"') && trimmed_idx.ends_with('"'))
                                 || (trimmed_idx.starts_with('\'') && trimmed_idx.ends_with('\''))
@@ -10129,20 +14016,81 @@ impl<'a> CodeGenerator<'a> {
                                 ));
                             } else {
                                 let idx_tv = self.eval_typed(index_expr, ir, scope_tree, string_constants, temp_counter);
-                                let idx_64 = self.coerce_to_i64(idx_tv, ir, temp_counter);
+                                let idx_64 = self.coerce_to_raw_i64_bits(idx_tv, ir, temp_counter);
+                                let is_id = *temp_counter;
+                                *temp_counter += 1;
+                                let idx_p = format!("%iset_kp_{}", is_id);
+                                let idx_pk = format!("%iset_kpk_{}", is_id);
+                                let is_kstr = format!("%iset_kstr_{}", is_id);
                                 ir.push_str(&format!(
-                                    "  call void @__omni_map_set_int_typed(i8* {}, i64 {}, i64 {}, i64 {})\n",
-                                    col_loaded, idx_64, val_64, val_kind
+                                    "  {} = inttoptr i64 {} to i8*\n  {} = call i64 @__omni_ptr_kind(i8* {})\n  {} = icmp eq i64 {}, 6\n  br i1 {}, label %iset_ms_{}, label %iset_mi_{}\n\niset_ms_{}:\n  call void @__omni_map_set_typed(i8* {}, i8* {}, i64 {}, i64 {})\n  br label %iset_md_{}\n\niset_mi_{}:\n  call void @__omni_map_set_int_typed(i8* {}, i64 {}, i64 {}, i64 {})\n  br label %iset_md_{}\n\niset_md_{}:\n",
+                                    idx_p, idx_64, idx_pk, idx_p, is_kstr, idx_pk, is_kstr, is_id, is_id,
+                                    is_id, col_loaded, idx_p, val_64, val_kind, is_id,
+                                    is_id, col_loaded, idx_64, val_64, val_kind, is_id,
+                                    is_id
                                 ));
                             }
-                        } else {
-                            // Default to slice
+                        } else if known_is_map == Some(false) {
                             let idx_tv = self.eval_typed(index_expr, ir, scope_tree, string_constants, temp_counter);
                             let idx_64 = self.coerce_to_i64(idx_tv, ir, temp_counter);
                             ir.push_str(&format!(
                                 "  call void @__omni_slice_set(i8* {}, i64 {}, i64 {})\n",
                                 col_loaded, idx_64, val_64
                             ));
+                        } else {
+                            // Runtime-polymorphic `obj.field[k] = v` / `dyn_col[k] = v` via `@__omni_ptr_kind`
+                            let idx_tv = self.eval_typed(index_expr, ir, scope_tree, string_constants, temp_counter);
+                            let idx_64 = self.coerce_to_raw_i64_bits(idx_tv, ir, temp_counter);
+                            let is_id = *temp_counter;
+                            *temp_counter += 1;
+                            let col_pk = format!("%iset_cpk_{}", is_id);
+                            let is_mp = format!("%iset_cmp_{}", is_id);
+                            let is_sl = format!("%iset_csl_{}", is_id);
+                            let idx_p = format!("%iset_dkp_{}", is_id);
+                            let idx_pk = format!("%iset_dkpk_{}", is_id);
+                            let is_kstr = format!("%iset_dkstr_{}", is_id);
+                            let mut setitem_defs: Vec<&String> = scope_tree
+                                .method_defining_class
+                                .iter()
+                                .filter_map(|((_, m), dc)| if m == "__setitem__" { Some(dc) } else { None })
+                                .collect();
+                            setitem_defs.sort();
+                            let has_setitem = !setitem_defs.is_empty() && !self.target_triple.starts_with("thumb");
+                            let after_sl_lbl = if has_setitem {
+                                format!("iset_dchkobj_{}", is_id)
+                            } else {
+                                format!("iset_ddone_{}", is_id)
+                            };
+                            ir.push_str(&format!(
+                                "  {} = call i64 @__omni_ptr_kind(i8* {})\n  {} = icmp eq i64 {}, 2\n  br i1 {}, label %iset_dmp_{}, label %iset_dchk_{}\n\niset_dmp_{}:\n  {} = inttoptr i64 {} to i8*\n  {} = call i64 @__omni_ptr_kind(i8* {})\n  {} = icmp eq i64 {}, 6\n  br i1 {}, label %iset_dms_{}, label %iset_dmi_{}\n\niset_dms_{}:\n  call void @__omni_map_set_typed(i8* {}, i8* {}, i64 {}, i64 {})\n  br label %iset_ddone_{}\n\niset_dmi_{}:\n  call void @__omni_map_set_int_typed(i8* {}, i64 {}, i64 {}, i64 {})\n  br label %iset_ddone_{}\n\niset_dchk_{}:\n  {} = icmp eq i64 {}, 1\n  br i1 {}, label %iset_dsl_{}, label %{}\n\niset_dsl_{}:\n  call void @__omni_slice_set(i8* {}, i64 {}, i64 {})\n  br label %iset_ddone_{}\n\n",
+                                col_pk, col_loaded, is_mp, col_pk, is_mp, is_id, is_id,
+                                is_id, idx_p, idx_64, idx_pk, idx_p, is_kstr, idx_pk, is_kstr, is_id, is_id,
+                                is_id, col_loaded, idx_p, val_64, val_kind, is_id,
+                                is_id, col_loaded, idx_64, val_64, val_kind, is_id,
+                                is_id, is_sl, col_pk, is_sl, is_id, after_sl_lbl,
+                                is_id, col_loaded, idx_64, val_64, is_id
+                            ));
+                            if has_setitem {
+                                let is_obj = format!("%iset_cobj_{}", is_id);
+                                ir.push_str(&format!(
+                                    "iset_dchkobj_{}:\n  {} = icmp eq i64 {}, 5\n  br i1 {}, label %iset_dobj_{}, label %iset_ddone_{}\n\niset_dobj_{}:\n",
+                                    is_id, is_obj, col_pk, is_obj, is_id, is_id, is_id
+                                ));
+                                let _ = self.emit_method_dispatch(
+                                    None,
+                                    setitem_defs[0],
+                                    "__setitem__",
+                                    &col_loaded,
+                                    &[index_expr.clone(), val_expr.clone()],
+                                    true,
+                                    ir,
+                                    scope_tree,
+                                    string_constants,
+                                    temp_counter,
+                                );
+                                ir.push_str(&format!("  br label %iset_ddone_{}\n\n", is_id));
+                            }
+                            ir.push_str(&format!("iset_ddone_{}:\n", is_id));
                         }
                     }
                 }
@@ -10153,9 +14101,22 @@ impl<'a> CodeGenerator<'a> {
                     entries,
                     is_scoped_decl,
                 } => {
-                    let ptr = format!("%map_var_{}_{}", target, *temp_counter);
-                    *temp_counter += 1;
-                    ir.push_str(&format!("  {} = alloca i8*\n", ptr));
+                    let existing_i64_slot = if !*is_scoped_decl {
+                        scope_tree
+                            .resolve(target)
+                            .filter(|b| b.type_hint == "i64" || b.type_hint.starts_with("i64 ("))
+                            .map(|b| b.llvm_ptr.clone())
+                    } else {
+                        None
+                    };
+                    let ptr = if let Some(ref es) = existing_i64_slot {
+                        es.clone()
+                    } else {
+                        let p = format!("%map_var_{}_{}", target, *temp_counter);
+                        *temp_counter += 1;
+                        ir.push_str(&format!("  {} = alloca i8*\n", p));
+                        p
+                    };
 
                     let initial_cap = entries.len().max(8);
                     let map_res = format!("%map_init_{}", *temp_counter);
@@ -10164,7 +14125,16 @@ impl<'a> CodeGenerator<'a> {
                         "  {} = call i8* @__omni_map_create(i64 {})\n",
                         map_res, initial_cap
                     ));
-                    ir.push_str(&format!("  store i8* {}, i8** {}\n", map_res, ptr));
+                    if existing_i64_slot.is_some() {
+                        let p2i = format!("%map_p2i_{}", *temp_counter);
+                        *temp_counter += 1;
+                        ir.push_str(&format!(
+                            "  {} = ptrtoint i8* {} to i64\n  store i64 {}, i64* {}\n",
+                            p2i, map_res, p2i, ptr
+                        ));
+                    } else {
+                        ir.push_str(&format!("  store i8* {}, i8** {}\n", map_res, ptr));
+                    }
 
                     let mut inferred_map_elem: Option<String> = None;
                     for (k, v) in entries {
@@ -10182,6 +14152,16 @@ impl<'a> CodeGenerator<'a> {
                                 "  call void @__omni_map_set_int_typed(i8* {}, i64 {}, i64 {}, i64 {})\n",
                                 map_res, k64, val_64, vkind
                             ));
+                        } else if let Some(lit_k) = k.strip_prefix("\x01str:") {
+                            if let Some((const_name, len)) = Self::find_string_constant(string_constants, lit_k) {
+                                scope_tree.map_key_types.insert((target.clone(), lit_k.to_string()), vtag);
+                                let str_ptr = format!("%str_ptr_{}", *temp_counter);
+                                *temp_counter += 1;
+                                ir.push_str(&format!(
+                                    "  {} = getelementptr inbounds [{} x i8], [{} x i8]* {}, i64 0, i64 0\n  call void @__omni_map_set_typed(i8* {}, i8* {}, i64 {}, i64 {})\n",
+                                    str_ptr, len, len, const_name, map_res, str_ptr, val_64, vkind
+                                ));
+                            }
                         } else if let Some(kb) = scope_tree.resolve(k) {
                             if is_string_type_hint(&kb.type_hint) {
                                 let kp = self.eval_str_ptr(k, ir, scope_tree, string_constants, temp_counter);
@@ -10212,27 +14192,40 @@ impl<'a> CodeGenerator<'a> {
                         }
                     }
 
-                    // Register RAII cleanup for map resource
-                    deferred_frees.push(CleanupOp::DestroyMap(ptr.clone()));
-
-                    if let Some(etag) = inferred_map_elem {
-                        scope_tree.collection_elem_types.insert(target.clone(), etag);
+                    // Register RAII cleanup for map resource (only for newly allocated owned i8* slots)
+                    if existing_i64_slot.is_none() {
+                        deferred_frees.push(CleanupOp::DestroyMap(ptr.clone()));
+                        if let Some(etag) = inferred_map_elem {
+                            scope_tree.collection_elem_types.insert(target.clone(), etag);
+                        }
+                        scope_tree.insert(
+                            target.clone(),
+                            SymbolBinding {
+                                name: target.clone(),
+                                llvm_ptr: ptr,
+                                type_hint: "i8* (omni_map)".to_string(),
+                                is_scoped: *is_scoped_decl,
+                            },
+                        );
                     }
-                    scope_tree.insert(
-                        target.clone(),
-                        SymbolBinding {
-                            name: target.clone(),
-                            llvm_ptr: ptr,
-                            type_hint: "i8* (omni_map)".to_string(),
-                            is_scoped: *is_scoped_decl,
-                        },
-                    );
                 }
 
                 // 12. Go Concurrency Spawn: `go <call_expr>`
                 Statement::GoSpawn { call_expr, idiom: _ } => {
                     let parts: Vec<&str> = call_expr.splitn(2, '(').collect();
-                    let target_fn = parts[0].trim();
+                    let raw_target_fn = parts[0].trim();
+                    let target_fn = if !scope_tree.known_functions.contains(raw_target_fn)
+                        && raw_target_fn.contains('.')
+                    {
+                        let leaf = raw_target_fn.rsplit('.').next().unwrap_or(raw_target_fn).trim();
+                        if scope_tree.known_functions.contains(leaf) {
+                            leaf
+                        } else {
+                            raw_target_fn
+                        }
+                    } else {
+                        raw_target_fn
+                    };
                     let raw_arg_str = parts.get(1).map(|s| s.trim_end_matches(')').trim()).unwrap_or("");
                     let spawn_args: Vec<String> = if raw_arg_str.is_empty() {
                         Vec::new()
@@ -10240,7 +14233,88 @@ impl<'a> CodeGenerator<'a> {
                         omni_parser::OmniParser::split_respecting_quotes(raw_arg_str, ',')
                     };
 
-                    if spawn_args.len() >= 2 {
+                    if let Some(clos_b) = scope_tree
+                        .resolve(target_fn)
+                        .filter(|b| b.type_hint.starts_with("i8*"))
+                        .cloned()
+                    {
+                        // Local closure / anonymous `go func(...) { ... }(args)` spawn:
+                        // heap-pack `[clos_ptr, a0..a5]` (56 bytes) and dispatch through a lifted trampoline.
+                        let gid = *temp_counter;
+                        *temp_counter += 1;
+                        let tramp_name = format!("__omni_trampoline_go_clos_{}", gid);
+                        let tramp_ir = format!(
+                            "define void @{}(i8* %raw_pack) {{\n\
+entry:\n\
+  %p64 = bitcast i8* %raw_pack to i64*\n\
+  %p_cl = getelementptr inbounds i64, i64* %p64, i64 0\n\
+  %cl64 = load i64, i64* %p_cl\n\
+  %cl = inttoptr i64 %cl64 to i8*\n\
+  %p0 = getelementptr inbounds i64, i64* %p64, i64 1\n\
+  %a0 = load i64, i64* %p0\n\
+  %p1 = getelementptr inbounds i64, i64* %p64, i64 2\n\
+  %a1 = load i64, i64* %p1\n\
+  %p2 = getelementptr inbounds i64, i64* %p64, i64 3\n\
+  %a2 = load i64, i64* %p2\n\
+  %p3 = getelementptr inbounds i64, i64* %p64, i64 4\n\
+  %a3 = load i64, i64* %p3\n\
+  %p4 = getelementptr inbounds i64, i64* %p64, i64 5\n\
+  %a4 = load i64, i64* %p4\n\
+  %p5 = getelementptr inbounds i64, i64* %p64, i64 6\n\
+  %a5 = load i64, i64* %p5\n\
+  call void @free(i8* %raw_pack)\n\
+  %is_null = icmp eq i8* %cl, null\n\
+  br i1 %is_null, label %done, label %valid\n\n\
+valid:\n\
+  %fn_raw = call i8* @__omni_closure_fn(i8* %cl)\n\
+  %env_raw = call i8* @__omni_closure_env(i8* %cl)\n\
+  %has_env = icmp ne i8* %env_raw, null\n\
+  br i1 %has_env, label %with_env, label %bare\n\n\
+with_env:\n\
+  %env_i64 = ptrtoint i8* %env_raw to i64\n\
+  %fp_env = bitcast i8* %fn_raw to i64 (i64, i64, i64, i64, i64, i64, i64)*\n\
+  %r_env = call i64 %fp_env(i64 %env_i64, i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5)\n\
+  br label %done\n\n\
+bare:\n\
+  %fp_bare = bitcast i8* %fn_raw to i64 (i64, i64, i64, i64, i64, i64)*\n\
+  %r_bare = call i64 %fp_bare(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5)\n\
+  br label %done\n\n\
+done:\n\
+  ret void\n\
+}}\n\n",
+                            tramp_name
+                        );
+                        self.lifted_closures_ir.borrow_mut().push_str(&tramp_ir);
+
+                        let pack_raw = format!("%spawn_cpack_raw_{}", gid);
+                        let pack_i64 = format!("%spawn_cpack_i64_{}", gid);
+                        let cl_ld = format!("%spawn_cl_ld_{}", gid);
+                        let cl_i64 = format!("%spawn_cl_i64_{}", gid);
+                        let cl_slot = format!("%spawn_cl_slot_{}", gid);
+                        ir.push_str(&format!(
+                            "  {} = call i8* @malloc(i64 56)\n  {} = bitcast i8* {} to i64*\n  {} = load i8*, i8** {}\n  {} = ptrtoint i8* {} to i64\n  {} = getelementptr inbounds i64, i64* {}, i64 0\n  store i64 {}, i64* {}\n",
+                            pack_raw, pack_i64, pack_raw, cl_ld, clos_b.llvm_ptr, cl_i64, cl_ld, cl_slot, pack_i64, cl_i64, cl_slot
+                        ));
+                        for slot in 0..6usize {
+                            let val_i64 = if let Some(arg_s) = spawn_args.get(slot) {
+                                let a_trim = Self::strip_kwarg_prefix(arg_s.trim());
+                                let tv = self.eval_typed(a_trim, ir, scope_tree, string_constants, temp_counter);
+                                self.coerce_to_raw_i64_bits(tv, ir, temp_counter)
+                            } else {
+                                "-581005069656919554".to_string()
+                            };
+                            let slot_ptr = format!("%spawn_cslot_{}_{}", slot, *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!("  {} = getelementptr inbounds i64, i64* {}, i64 {}\n", slot_ptr, pack_i64, slot + 1));
+                            ir.push_str(&format!("  store i64 {}, i64* {}\n", val_i64, slot_ptr));
+                        }
+                        ir.push_str(&format!("  ; >>> [Go Concurrency Closure Spawn: {}]\n", call_expr));
+                        ir.push_str(&format!(
+                            "  call void @__omni_go_spawn(void (i8*)* @{}, i8* {})\n",
+                            tramp_name, pack_raw
+                        ));
+                        ir.push_str("  ; <<< [End Go Spawn]\n");
+                    } else if spawn_args.len() >= 2 {
                         // Multi-argument goroutine spawn: heap-pack up to 6 `i64` slots (48 bytes) for `@__omni_trampoline_pack_<fn>`.
                         let pack_raw = format!("%spawn_pack_raw_{}", *temp_counter);
                         *temp_counter += 1;
@@ -10333,6 +14407,11 @@ impl<'a> CodeGenerator<'a> {
                         "  ; >>> [OMNI INTERPRETIVE ANCHOR #{} at {}:{}-{}]\n",
                         anchor_id, file, line_start, line_end
                     ));
+                    if !self.is_user_fn(fn_name)
+                        && !envelope.import_chain.iter().any(|i| i.starts_with("__OMNI_SHORT_CIRCUIT_IR__:"))
+                    {
+                        continue;
+                    }
                     let synthesized = self.engine.lower_intent(&envelope, temp)?;
                     let (dyn_decls, body) = extract_declarations_and_body(&synthesized);
                     advance_ssa_counter_past_body(&body, temp_counter);
@@ -10376,6 +14455,126 @@ impl<'a> CodeGenerator<'a> {
                         None
                     };
 
+                    let mut intent_imports = import_chain.to_vec();
+                    // Generic C-ABI intent short-circuit: if the intent explicitly names an imported
+                    // `__OMNI_C_SYM__:<fn>:<ret> @<fn>(<params>)` and mentions matching live SSA vars,
+                    // assemble a deterministic Clang-verified call block before invoking the LLM.
+                    let intent_tokens: Vec<&str> = clean_instruction
+                        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .filter(|t| !t.is_empty())
+                        .collect();
+                    if let Some((c_name, c_proto)) = intent_imports.iter().find_map(|imp| {
+                        imp.strip_prefix("__OMNI_C_SYM__:")
+                            .and_then(|rest| rest.split_once(':'))
+                            .filter(|(n, _)| intent_tokens.contains(n))
+                            .map(|(n, p)| (n.to_string(), p.trim().to_string()))
+                    }) {
+                        if let (Some(at_pos), Some(lp), Some(rp)) = (c_proto.find('@'), c_proto.find('('), c_proto.rfind(')')) {
+                            let ret_ty = c_proto[..at_pos].trim();
+                            let params_raw = c_proto[lp + 1..rp].trim();
+                            let param_tys: Vec<&str> = if params_raw.is_empty() {
+                                Vec::new()
+                            } else {
+                                params_raw.split(',').map(|s| s.trim()).collect()
+                            };
+                            let mut mentioned_vars: Vec<&SsaVariable> = Vec::new();
+                            for tok in &intent_tokens {
+                                if let Some(sv) = active_symbols.iter().find(|v| v.name == *tok) {
+                                    if !mentioned_vars.iter().any(|m| m.name == sv.name) {
+                                        mentioned_vars.push(sv);
+                                    }
+                                }
+                            }
+                            let is_i8_ptr_slot = |sv: &SsaVariable| -> bool {
+                                sv.type_hint.starts_with("i8*")
+                                    || sv.llvm_name.contains("umo_slot_")
+                                    || sv.llvm_name.starts_with("%str_var_")
+                                    || sv.llvm_name.starts_with("%col_ref_")
+                                    || sv.llvm_name.contains("_ptr")
+                            };
+                            let mut used_vars: HashSet<&str> = HashSet::new();
+                            let mut matched_args: Vec<(&SsaVariable, &str)> = Vec::new();
+                            for pty in &param_tys {
+                                let wants_ptr = *pty == "i8*";
+                                let pick = mentioned_vars
+                                    .iter()
+                                    .copied()
+                                    .find(|sv| !used_vars.contains(sv.name.as_str()) && (wants_ptr || !is_i8_ptr_slot(sv)))
+                                    .or_else(|| {
+                                        active_symbols.iter().find(|sv| {
+                                            sv.name != "self"
+                                                && sv.name != "this"
+                                                && !used_vars.contains(sv.name.as_str())
+                                                && (is_i8_ptr_slot(sv) == wants_ptr)
+                                        })
+                                    })
+                                    .or_else(|| {
+                                        mentioned_vars
+                                            .iter()
+                                            .copied()
+                                            .find(|sv| !used_vars.contains(sv.name.as_str()))
+                                    });
+                                if let Some(sv) = pick {
+                                    used_vars.insert(sv.name.as_str());
+                                    matched_args.push((sv, *pty));
+                                }
+                            }
+                            if matched_args.len() == param_tys.len() {
+                                let mut sc_lines = Vec::new();
+                                let mut call_args = Vec::new();
+                                let mut idx_base = *temp_counter;
+                                let mut ok = true;
+                                for (sv, pty) in &matched_args {
+                                    let is_ptr_slot = is_i8_ptr_slot(sv);
+                                    match *pty {
+                                        "i8*" => {
+                                            if is_ptr_slot {
+                                                let r = format!("%sc_arg_{}", idx_base);
+                                                idx_base += 1;
+                                                sc_lines.push(format!("  {} = load i8*, i8** {}", r, sv.llvm_name));
+                                                call_args.push(format!("i8* {}", r));
+                                            } else {
+                                                let r1 = format!("%sc_arg_{}", idx_base);
+                                                let r2 = format!("%sc_ptr_{}", idx_base);
+                                                idx_base += 1;
+                                                sc_lines.push(format!("  {} = load i64, i64* {}", r1, sv.llvm_name));
+                                                sc_lines.push(format!("  {} = inttoptr i64 {} to i8*", r2, r1));
+                                                call_args.push(format!("i8* {}", r2));
+                                            }
+                                        }
+                                        "i64" => {
+                                            let r = format!("%sc_arg_{}", idx_base);
+                                            idx_base += 1;
+                                            sc_lines.push(format!("  {} = load i64, i64* {}", r, sv.llvm_name));
+                                            call_args.push(format!("i64 {}", r));
+                                        }
+                                        "i32" => {
+                                            let r1 = format!("%sc_arg_{}", idx_base);
+                                            let r2 = format!("%sc_i32_{}", idx_base);
+                                            idx_base += 1;
+                                            sc_lines.push(format!("  {} = load i64, i64* {}", r1, sv.llvm_name));
+                                            sc_lines.push(format!("  {} = trunc i64 {} to i32", r2, r1));
+                                            call_args.push(format!("i32 {}", r2));
+                                        }
+                                        _ => {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if ok {
+                                    if ret_ty == "void" {
+                                        sc_lines.push(format!("  call void @{}({})", c_name, call_args.join(", ")));
+                                    } else {
+                                        let r = format!("%sc_ret_{}", idx_base);
+                                        sc_lines.push(format!("  {} = call {} @{}({})", r, ret_ty, c_name, call_args.join(", ")));
+                                    }
+                                    intent_imports.push(format!("__OMNI_SHORT_CIRCUIT_IR__:{}", sc_lines.join("\n")));
+                                }
+                            }
+                        }
+                    }
+
                     let envelope = SsaContextEnvelope {
                         target_abi: self.target_triple.clone(),
                         enclosing_fn: fn_name.to_string(),
@@ -10392,13 +14591,18 @@ impl<'a> CodeGenerator<'a> {
                         action_directive: Some("LOWER_ANONYMOUS_INTENT".to_string()),
                         ecosystem_context: ecosystem_context.map(|s| s.to_string()),
                         lifetime_context: None,
-                        import_chain: import_chain.to_vec(),
+                        import_chain: intent_imports,
                     };
 
                     ir.push_str(&format!(
                         "  ; =========================================================================\n  ; >>> [OMNI INTERPRETIVE ANCHOR: ANCHOR_{}]\n  ; Source: {}:{}\n  ; Directive: LOWER_ANONYMOUS_INTENT\n  ; Physical Source: \"{}\"\n  ; =========================================================================\n",
                         *lbl_counter, fn_name, *lbl_counter, instruction.trim()
                     ));
+                    if !self.is_user_fn(fn_name)
+                        && !envelope.import_chain.iter().any(|i| i.starts_with("__OMNI_SHORT_CIRCUIT_IR__:"))
+                    {
+                        continue;
+                    }
                     let synthesized = self.engine.lower_intent(&envelope, temp)?;
                     let (dyn_decls, body) = extract_declarations_and_body(&synthesized);
                     advance_ssa_counter_past_body(&body, temp_counter);
@@ -10450,6 +14654,86 @@ impl<'a> CodeGenerator<'a> {
                             break;
                         }
                         continue;
+                    }
+                    // Real superclass delegation: `super().method(...)`, `super(Cls, self).method(...)`, `super(...)`
+                    if (trimmed_code.starts_with("super().") || trimmed_code.starts_with("super("))
+                        && trimmed_code.ends_with(')')
+                    {
+                        if let Some(self_b) = scope_tree.resolve("self").cloned() {
+                            if let Some(cls_name) = self_b.type_hint.strip_prefix("%struct.").map(|s| s.trim_end_matches('*')) {
+                                let parsed_super: Option<(String, String)> = if let Some(dot_pos) = trimmed_code.find(").") {
+                                    let after = &trimmed_code[dot_pos + 2..];
+                                    after.find('(').map(|lp| {
+                                        (after[..lp].trim().to_string(), after[lp + 1..after.len() - 1].to_string())
+                                    })
+                                } else if let Some(lp) = trimmed_code.find('(') {
+                                    Some(("__init__".to_string(), trimmed_code[lp + 1..trimmed_code.len() - 1].to_string()))
+                                } else {
+                                    None
+                                };
+                                if let Some((smethod, sargs_str)) = parsed_super {
+                                    if let Some(bases) = scope_tree.class_bases.get(cls_name).cloned() {
+                                        let target_base = bases.iter().find_map(|b| {
+                                            let b_clean = b.rsplit('.').next().unwrap_or(b).trim();
+                                            scope_tree
+                                                .method_defining_class
+                                                .get(&(b_clean.to_string(), smethod.clone()))
+                                                .map(|def| (b_clean.to_string(), def.clone()))
+                                        });
+                                        if let Some((base_cls, def_cls)) = target_base {
+                                            let sraw_args: Vec<String> = if sargs_str.trim().is_empty() {
+                                                Vec::new()
+                                            } else {
+                                                omni_parser::OmniParser::split_respecting_quotes(&sargs_str, ',')
+                                            };
+                                            let sld = format!("%super_self_{}", *temp_counter);
+                                            let sraw = format!("%super_raw_{}", *temp_counter);
+                                            *temp_counter += 1;
+                                            ir.push_str(&format!(
+                                                "  {} = load %struct.{}*, %struct.{}** {}\n  {} = bitcast %struct.{}* {} to i8*\n",
+                                                sld, cls_name, cls_name, self_b.llvm_ptr, sraw, cls_name, sld
+                                            ));
+                                            let _ = self.emit_method_dispatch(
+                                                Some(&base_cls),
+                                                &def_cls,
+                                                &smethod,
+                                                &sraw,
+                                                &sraw_args,
+                                                false,
+                                                ir,
+                                                scope_tree,
+                                                string_constants,
+                                                temp_counter,
+                                            );
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some(ref gen_p) = scope_tree.generator_out_ptr.clone() {
+                        if let Some(rest) = trimmed_code.strip_prefix("yield from ") {
+                            let rest_t = rest.trim();
+                            if !rest_t.is_empty() {
+                                let tv = self.eval_typed(rest_t, ir, scope_tree, string_constants, temp_counter);
+                                let sp = self.coerce_to_ptr(tv, ir, temp_counter);
+                                ir.push_str(&format!("  call void @__omni_slice_extend(i8* {}, i8* {})\n", gen_p, sp));
+                            }
+                            continue;
+                        } else if let Some(rest) = trimmed_code.strip_prefix("yield ") {
+                            let rest_t = rest.trim();
+                            if !rest_t.is_empty() {
+                                let tv = self.eval_typed(rest_t, ir, scope_tree, string_constants, temp_counter);
+                                let bits = self.coerce_to_raw_i64_bits(tv, ir, temp_counter);
+                                ir.push_str(&format!("  call void @__omni_slice_append(i8* {}, i64 {})\n", gen_p, bits));
+                            }
+                            continue;
+                        } else if trimmed_code == "yield" {
+                            ir.push_str(&format!("  call void @__omni_slice_append(i8* {}, i64 {})\n", gen_p, OMNI_NULL_SENTINEL));
+                            continue;
+                        }
                     }
                     if trimmed_code == "pass"
                         || trimmed_code == "yield"
@@ -10636,7 +14920,10 @@ impl<'a> CodeGenerator<'a> {
                                         continue;
                                     }
                                     if !is_rust_tail_expr {
+                                        let root_rec = parts[0].trim();
                                         if scope_tree.resolve(rec).is_some()
+                                            || scope_tree.resolve(root_rec).is_some()
+                                            || scope_tree.module_globals.contains_key(root_rec)
                                             || scope_tree.class_fields.contains_key(rec)
                                             || scope_tree.c_module_aliases.contains(rec)
                                             || scope_tree.known_functions.contains(method)
@@ -10713,6 +15000,11 @@ impl<'a> CodeGenerator<'a> {
                         import_chain: import_chain.to_vec(),
                     };
 
+                    if !self.is_user_fn(fn_name)
+                        && !envelope.import_chain.iter().any(|i| i.starts_with("__OMNI_SHORT_CIRCUIT_IR__:"))
+                    {
+                        continue;
+                    }
                     let synthesized = self.engine.lower_intent(&envelope, temp)?;
                     let (dyn_decls, body) = extract_declarations_and_body(&synthesized);
                     advance_ssa_counter_past_body(&body, temp_counter);
@@ -10739,7 +15031,18 @@ impl<'a> CodeGenerator<'a> {
                     if let Some(open) = with_cand_expr.find('(') {
                         if with_cand_expr.ends_with(')') {
                             let raw_cls_cand = with_cand_expr[..open].trim();
-                            let cls_cand = raw_cls_cand.split('<').next().unwrap_or(raw_cls_cand).trim();
+                            let cls_cand_raw = raw_cls_cand.split('<').next().unwrap_or(raw_cls_cand).trim();
+                            let cls_cand = if scope_tree.class_fields.contains_key(cls_cand_raw) {
+                                cls_cand_raw
+                            } else if let Some(tail) = cls_cand_raw
+                                .rsplit(&['.', ':'][..])
+                                .next()
+                                .filter(|t| scope_tree.class_fields.contains_key(*t))
+                            {
+                                tail
+                            } else {
+                                cls_cand_raw
+                            };
                             if scope_tree.class_fields.contains_key(cls_cand) {
                                 let cls_name = cls_cand.to_string();
                                 let f_count = scope_tree.class_fields.get(&cls_name).map(|m| m.len()).unwrap_or(1);
@@ -10895,21 +15198,21 @@ impl<'a> CodeGenerator<'a> {
                     let rhs_tuple_parts = omni_parser::OmniParser::split_respecting_quotes(unwrapped_rhs, ',');
                     let is_inline_tuple = rhs_tuple_parts.len() == targets.len() && rhs_tuple_parts.len() > 1;
 
-                    let (rhs_ptr_opt, pre_evaluated_rhs): (Option<String>, Option<Vec<TypedValue>>) = if is_inline_tuple {
+                    let (rhs_ptr_opt, pre_evaluated_rhs, rhs_struct_cls): (Option<String>, Option<Vec<TypedValue>>, Option<String>) = if is_inline_tuple {
                         let mut vals = Vec::with_capacity(targets.len());
                         for idx in 0..targets.len() {
                             let p_trim = rhs_tuple_parts[idx].trim();
                             let tv = self.eval_typed(p_trim, ir, scope_tree, string_constants, temp_counter);
                             vals.push(tv);
                         }
-                        (None, Some(vals))
+                        (None, Some(vals), None)
                     } else if let Some(b) = scope_tree.resolve(expr_trim) {
                         let tl = b.type_hint.to_lowercase();
                         if b.type_hint.contains("omni_slice") || b.type_hint.starts_with("i8*") {
                             let ld = format!("%unpack_src_{}", *temp_counter);
                             *temp_counter += 1;
                             ir.push_str(&format!("  {} = load i8*, i8** {}\n", ld, b.llvm_ptr));
-                            (Some(ld), None)
+                            (Some(ld), None, None)
                         } else if tl.contains("tuple") || tl.contains("slice") || tl.contains("list") || tl == "i64" {
                             let ld = format!("%unpack_src_i64_{}", *temp_counter);
                             *temp_counter += 1;
@@ -10917,10 +15220,14 @@ impl<'a> CodeGenerator<'a> {
                             let ptr = format!("%unpack_src_{}", *temp_counter);
                             *temp_counter += 1;
                             ir.push_str(&format!("  {} = inttoptr i64 {} to i8*\n", ptr, ld));
-                            (Some(ptr), None)
+                            (Some(ptr), None, None)
                         } else {
                             ir.push_str("  call void @__omni_c_return_ptr(i8* null)\n");
                             let rhs_tv = self.eval_typed(expr_trim, ir, scope_tree, string_constants, temp_counter);
+                            let struct_cls = match &rhs_tv.ty {
+                                IrType::StructPtr(c) => Some(c.clone()),
+                                _ => None,
+                            };
                             let tramp_ptr = format!("%tramp_unpack_src_{}", *temp_counter);
                             *temp_counter += 1;
                             ir.push_str(&format!("  {} = call i8* @__omni_c_consume_returned_ptr()\n", tramp_ptr));
@@ -10931,11 +15238,15 @@ impl<'a> CodeGenerator<'a> {
                             let ptr = format!("%unpack_src_{}", *temp_counter);
                             *temp_counter += 1;
                             ir.push_str(&format!("  {} = select i1 {}, i8* {}, i8* {}\n", ptr, tramp_is_null, fallback_ptr, tramp_ptr));
-                            (Some(ptr), None)
+                            (Some(ptr), None, struct_cls)
                         }
                     } else {
                         ir.push_str("  call void @__omni_c_return_ptr(i8* null)\n");
                         let rhs_tv = self.eval_typed(expr_trim, ir, scope_tree, string_constants, temp_counter);
+                        let struct_cls = match &rhs_tv.ty {
+                            IrType::StructPtr(c) => Some(c.clone()),
+                            _ => None,
+                        };
                         let tramp_ptr = format!("%tramp_unpack_src_{}", *temp_counter);
                         *temp_counter += 1;
                         ir.push_str(&format!("  {} = call i8* @__omni_c_consume_returned_ptr()\n", tramp_ptr));
@@ -10946,7 +15257,7 @@ impl<'a> CodeGenerator<'a> {
                         let ptr = format!("%unpack_src_{}", *temp_counter);
                         *temp_counter += 1;
                         ir.push_str(&format!("  {} = select i1 {}, i8* {}, i8* {}\n", ptr, tramp_is_null, fallback_ptr, tramp_ptr));
-                        (Some(ptr), None)
+                        (Some(ptr), None, struct_cls)
                     };
 
                     // Resolve per-slot `IrType` from inline tuple expressions, intrinsics, or `fn_tuple_return_types`
@@ -10977,6 +15288,23 @@ impl<'a> CodeGenerator<'a> {
                             let ty = tv.ty.clone();
                             let bits = self.coerce_to_raw_i64_bits(tv, ir, temp_counter);
                             (bits, ty)
+                        } else if let Some(ref cls_name) = rhs_struct_cls {
+                            let rhs_ptr = rhs_ptr_opt.as_ref().unwrap();
+                            let fidx = scope_tree
+                                .class_fields
+                                .get(cls_name)
+                                .and_then(|m| m.get(target_trim))
+                                .copied()
+                                .unwrap_or(idx);
+                            let sc = format!("%unpack_st_{}_{}", idx, *temp_counter);
+                            let gep = format!("%unpack_gep_{}_{}", idx, *temp_counter);
+                            let ev = format!("%unpack_fld_{}_{}", idx, *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!(
+                                "  {} = bitcast i8* {} to %struct.{}*\n  {} = getelementptr inbounds %struct.{}, %struct.{}* {}, i32 0, i32 {}\n  {} = load i64, i64* {}\n",
+                                sc, rhs_ptr, cls_name, gep, cls_name, cls_name, sc, fidx, ev, gep
+                            ));
+                            (ev, IrType::I64)
                         } else {
                             let rhs_ptr = rhs_ptr_opt.as_ref().unwrap();
                             let ev = format!("%unpack_elem_{}_{}", idx, *temp_counter);
@@ -11008,7 +15336,15 @@ impl<'a> CodeGenerator<'a> {
                             let parts: Vec<&str> = target_trim.split('.').collect();
                             let rec = parts[0].trim();
                             let fld = parts[1].trim();
-                            if let Some(b) = scope_tree.resolve(rec) {
+                            let resolved_rec: Option<SymbolBinding> = scope_tree.resolve(rec).cloned().or_else(|| {
+                    scope_tree.module_globals.get(rec).map(|glob_sym| SymbolBinding {
+                        name: rec.to_string(),
+                        llvm_ptr: glob_sym.clone(),
+                        type_hint: "i64".to_string(),
+                        is_scoped: false,
+                    })
+                });
+                if let Some(b) = resolved_rec {
                                 if b.type_hint.starts_with("%struct.") {
                                     let cls_name = b.type_hint.trim_start_matches("%struct.").trim_end_matches('*');
                                     let f_idx = scope_tree.class_fields.get(cls_name).and_then(|m| m.get(fld)).copied().unwrap_or(0);
@@ -11091,33 +15427,45 @@ impl<'a> CodeGenerator<'a> {
                                 ));
                             }
                             IrType::Ptr => {
-                                let elem_ptr = format!("%unpack_ptr_{}_{}", idx, *temp_counter);
-                                *temp_counter += 1;
-                                ir.push_str(&format!(
-                                    "  {} = inttoptr i64 {} to i8*\n",
-                                    elem_ptr, elem_bits_i64
-                                ));
-                                let target_ptr = if let Some(ep) = existing_binding
-                                    .filter(|b| b.type_hint.starts_with("i8*"))
-                                    .map(|b| b.llvm_ptr)
-                                {
-                                    ep
+                                if let Some(eb) = existing_binding.as_ref().filter(|b| b.type_hint == "i64") {
+                                    let store_bits = if elem_bits_i64 == "0" {
+                                        "-581005069656919553".to_string()
+                                    } else {
+                                        elem_bits_i64
+                                    };
+                                    ir.push_str(&format!("  store i64 {}, i64* {}\n", store_bits, eb.llvm_ptr));
                                 } else {
-                                    let tp = format!("%ptr_{}_{}", target_trim, *temp_counter);
+                                    let uid = *temp_counter;
                                     *temp_counter += 1;
-                                    ir.push_str(&format!("  {} = alloca i8*\n", tp));
-                                    scope_tree.insert(
-                                        target_trim.to_string(),
-                                        SymbolBinding {
-                                            name: target_trim.to_string(),
-                                            llvm_ptr: tp.clone(),
-                                            type_hint: "i8* (string)".to_string(),
-                                            is_scoped: *is_scoped_decl,
-                                        },
-                                    );
-                                    tp
-                                };
-                                ir.push_str(&format!("  store i8* {}, i8** {}\n", elem_ptr, target_ptr));
+                                    let is_null_s = format!("%unpack_ns_{}_{}", idx, uid);
+                                    let norm_bits = format!("%unpack_nb_{}_{}", idx, uid);
+                                    let elem_ptr = format!("%unpack_ptr_{}_{}", idx, uid);
+                                    ir.push_str(&format!(
+                                        "  {} = icmp eq i64 {}, -581005069656919553\n  {} = select i1 {}, i64 0, i64 {}\n  {} = inttoptr i64 {} to i8*\n",
+                                        is_null_s, elem_bits_i64, norm_bits, is_null_s, elem_bits_i64, elem_ptr, norm_bits
+                                    ));
+                                    let target_ptr = if let Some(ep) = existing_binding
+                                        .filter(|b| b.type_hint.starts_with("i8*"))
+                                        .map(|b| b.llvm_ptr)
+                                    {
+                                        ep
+                                    } else {
+                                        let tp = format!("%ptr_{}_{}", target_trim, *temp_counter);
+                                        *temp_counter += 1;
+                                        ir.push_str(&format!("  {} = alloca i8*\n", tp));
+                                        scope_tree.insert(
+                                            target_trim.to_string(),
+                                            SymbolBinding {
+                                                name: target_trim.to_string(),
+                                                llvm_ptr: tp.clone(),
+                                                type_hint: "i8* (string)".to_string(),
+                                                is_scoped: *is_scoped_decl,
+                                            },
+                                        );
+                                        tp
+                                    };
+                                    ir.push_str(&format!("  store i8* {}, i8** {}\n", elem_ptr, target_ptr));
+                                }
                             }
                             _ => {
                                 if let Some(ref eb) = existing_binding {
@@ -11127,8 +15475,14 @@ impl<'a> CodeGenerator<'a> {
                                         ir.push_str(&format!("  {} = trunc i64 {} to i32\n", elem_i32, elem_bits_i64));
                                         ir.push_str(&format!("  store i32 {}, i32* {}\n", elem_i32, eb.llvm_ptr));
                                         continue;
-                                    } else if eb.type_hint == "i64" {
+                                    } else if eb.type_hint == "i64" || eb.type_hint.starts_with("i64 (") {
                                         ir.push_str(&format!("  store i64 {}, i64* {}\n", elem_bits_i64, eb.llvm_ptr));
+                                        continue;
+                                    } else if eb.type_hint.starts_with("i8*") {
+                                        let elem_p = format!("%unpack_p_{}_{}", idx, *temp_counter);
+                                        *temp_counter += 1;
+                                        ir.push_str(&format!("  {} = inttoptr i64 {} to i8*\n", elem_p, elem_bits_i64));
+                                        ir.push_str(&format!("  store i8* {}, i8** {}\n", elem_p, eb.llvm_ptr));
                                         continue;
                                     }
                                 }
@@ -11445,6 +15799,50 @@ impl<'a> CodeGenerator<'a> {
                     }
                 }
             }
+
+            if (fn_name == "main" || fn_name == "__omni_dep_init") && scope_tree.scopes.len() == 1 {
+                if fn_name == "__omni_dep_init" {
+                    // Module-level globals live for the entire process lifetime — never RAII-destroy
+                    // slices/maps/objects allocated inside `__omni_dep_init` on TryCatch or function exit.
+                    deferred_frees.retain(|op| matches!(op, CleanupOp::PopTryFrame));
+                }
+                let assign_target = match stmt {
+                    Statement::Assign { target, .. } => Some(target.as_str()),
+                    Statement::MapInit { target, .. } => Some(target.as_str()),
+                    Statement::ListInit { target, .. } => Some(target.as_str()),
+                    _ => None,
+                };
+                if let Some(t) = assign_target {
+                    if let Some(glob_sym) = scope_tree.module_globals.get(t).cloned() {
+                        if let Some(b) = scope_tree.resolve(t).cloned() {
+                            let gid = *temp_counter;
+                            *temp_counter += 1;
+                            if b.type_hint == "i64" {
+                                ir.push_str(&format!(
+                                    "  %gm_v_{} = load i64, i64* {}\n  store i64 %gm_v_{}, i64* {}\n",
+                                    gid, b.llvm_ptr, gid, glob_sym
+                                ));
+                            } else if b.type_hint == "double" {
+                                ir.push_str(&format!(
+                                    "  %gm_f_{} = load double, double* {}\n  %gm_b_{} = bitcast double %gm_f_{} to i64\n  store i64 %gm_b_{}, i64* {}\n",
+                                    gid, b.llvm_ptr, gid, gid, gid, glob_sym
+                                ));
+                            } else if b.type_hint.starts_with("%struct.") {
+                                let cls = b.type_hint.trim_start_matches("%struct.").trim_end_matches('*');
+                                ir.push_str(&format!(
+                                    "  %gm_s_{} = load %struct.{}*, %struct.{}** {}\n  %gm_p_{} = ptrtoint %struct.{}* %gm_s_{} to i64\n  store i64 %gm_p_{}, i64* {}\n",
+                                    gid, cls, cls, b.llvm_ptr, gid, cls, gid, gid, glob_sym
+                                ));
+                            } else if b.type_hint.starts_with("i8*") {
+                                ir.push_str(&format!(
+                                    "  %gm_p8_{} = load i8*, i8** {}\n  %gm_p_{} = ptrtoint i8* %gm_p8_{} to i64\n  store i64 %gm_p_{}, i64* {}\n",
+                                    gid, b.llvm_ptr, gid, gid, gid, glob_sym
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         Ok(custom_return)
@@ -11481,6 +15879,13 @@ impl<'a> CodeGenerator<'a> {
                         let ty = rhs.trim();
                         if ty.ends_with('*') {
                             out.push_str(&format!("  store {} null, {}* {}\n", ty, ty, lhs.trim()));
+                        } else if ty == "i64" {
+                            let init_v = if lhs.trim().starts_with("%ivar_") {
+                                OMNI_NULL_SENTINEL
+                            } else {
+                                0
+                            };
+                            out.push_str(&format!("  store i64 {}, i64* {}\n", init_v, lhs.trim()));
                         }
                     }
                 }
@@ -11706,7 +16111,7 @@ impl<'a> CodeGenerator<'a> {
                     }
                 }
                 ExprAst::FloatLit(_) => return Some(IrType::F64),
-                ExprAst::StrLit(_) | ExprAst::ListLit(_) | ExprAst::MapLit(_) => return Some(IrType::Ptr),
+                ExprAst::StrLit(_) | ExprAst::ListLit(_) | ExprAst::ListComp | ExprAst::MapLit(_) => return Some(IrType::Ptr),
                 ExprAst::Unary { op, rhs } if op == "-" || op == "+" => {
                     return Self::infer_expr_return_ir_type_with_locals(rhs.slice(e), class_fields, self_field_types, local_types);
                 }
@@ -12141,6 +16546,7 @@ impl<'a> CodeGenerator<'a> {
     pub fn generate_module_ir(&self, module: &OmniModule, temp: f32) -> anyhow::Result<String> {
         self.pending_semantic_errors.borrow_mut().clear();
         self.lifted_closures_ir.borrow_mut().clear();
+        self.user_lifted_closures_ir.borrow_mut().clear();
         self.vdispatch_emitted.borrow_mut().clear();
         self.closure_counter.set(0);
 
@@ -12185,6 +16591,7 @@ impl<'a> CodeGenerator<'a> {
             self.scan_strings_recursive(&func.body, &mut string_constants, &mut str_counter);
         }
         for cls in &module.structs_and_classes {
+            Self::intern_string(&mut string_constants, &mut str_counter, &cls.name);
             for f in &cls.fields {
                 if let Some(ref dv) = f.default_val {
                     let dt = dv.trim();
@@ -12207,7 +16614,7 @@ impl<'a> CodeGenerator<'a> {
         let mut c_module_aliases_set = HashSet::new();
         let mut valid_extmod_prefixes: HashSet<String> = HashSet::new();
         let mut local_foreign_syms: HashSet<String> = self.foreign_symbols.clone();
-        let mut has_open_ns_import = false;
+        let mut has_open_ns_import = self.open_inference;
         let mut has_unaliased_c_import = false;
 
         let sanitize_ext_id = |s: &str| -> String {
@@ -12343,7 +16750,11 @@ impl<'a> CodeGenerator<'a> {
         }
 
         for spine in &self.drilled_spines {
-            import_chain.push(format!("__OMNI_DRILLED_MECH__:{}", spine));
+            if spine.starts_with("__OMNI_") {
+                import_chain.push(spine.clone());
+            } else {
+                import_chain.push(format!("__OMNI_DRILLED_MECH__:{}", spine));
+            }
         }
 
         let ecosystem_context = if ecosystem_hints.is_empty() {
@@ -12358,25 +16769,74 @@ impl<'a> CodeGenerator<'a> {
         fn collect_inherited_fields(
             cls_name: &str,
             class_map: &HashMap<String, &omni_parser::ClassDef>,
+            known_class_names: &HashSet<String>,
             visited: &mut HashSet<String>,
         ) -> Vec<(String, Option<String>, Option<String>)> {
             if visited.contains(cls_name) {
                 return Vec::new();
             }
             visited.insert(cls_name.to_string());
-            let mut result = Vec::new();
+            let mut result: Vec<(String, Option<String>, Option<String>)> = Vec::new();
             if let Some(cls) = class_map.get(cls_name) {
                 for base in &cls.base_classes {
-                    let base_fields = collect_inherited_fields(base, class_map, visited);
+                    let b_clean = base.rsplit('.').next().unwrap_or(base).trim();
+                    let base_fields = collect_inherited_fields(b_clean, class_map, known_class_names, visited);
                     for bf in base_fields {
-                        if !result.iter().any(|(n, _, _)| n == &bf.0) {
+                        if let Some(ex) = result.iter_mut().find(|(n, _, _)| n == &bf.0) {
+                            if bf.1.is_some() && ex.1.is_none() {
+                                ex.1 = bf.1;
+                            }
+                            if bf.2.is_some() {
+                                ex.2 = bf.2;
+                            }
+                        } else {
                             result.push(bf);
                         }
                     }
                 }
                 for f in &cls.fields {
-                    if !result.iter().any(|(n, _, _)| n == &f.name) {
+                    if let Some(ex) = result.iter_mut().find(|(n, _, _)| n == &f.name) {
+                        if f.type_hint.is_some() {
+                            ex.1 = f.type_hint.clone();
+                        }
+                        if f.default_val.is_some() {
+                            ex.2 = f.default_val.clone();
+                        }
+                    } else {
                         result.push((f.name.clone(), f.type_hint.clone(), f.default_val.clone()));
+                    }
+                }
+                // Python `NamedTuple` / immutable class `__new__(cls, field1, field2, ...)` field seeding
+                if let Some(new_m) = cls.methods.iter().find(|m| m.name == "__new__") {
+                    for p in &new_m.params {
+                        let pn = p.name.trim_start_matches('*');
+                        if pn != "cls" && pn != "self" && !pn.is_empty() && !result.iter().any(|(n, _, _)| n == pn) {
+                            result.push((pn.to_string(), p.type_hint.clone(), p.default_val.clone()));
+                        }
+                    }
+                }
+                // Also harvest `self.<field>` assignments from this class's methods so subclasses inherit
+                // the exact same prefix layout as their base class (preventing OOB writes in `super().__init__`).
+                let mut f_names: Vec<String> = result.iter().map(|(n, _, _)| n.clone()).collect();
+                let mut f_types: HashMap<String, String> = HashMap::new();
+                for m in &cls.methods {
+                    let mut p_types = HashMap::new();
+                    for p in &m.params {
+                        if let Some(ref th) = p.type_hint {
+                            p_types.insert(p.name.clone(), th.trim().to_string());
+                        }
+                    }
+                    scan_unannotated_self_fields(&m.body, known_class_names, &p_types, &mut f_names, &mut f_types);
+                }
+                for fn_name in f_names {
+                    if let Some(ex) = result.iter_mut().find(|(n, _, _)| n == &fn_name) {
+                        if ex.1.is_none() {
+                            if let Some(ft) = f_types.get(&fn_name) {
+                                ex.1 = Some(ft.clone());
+                            }
+                        }
+                    } else {
+                        result.push((fn_name.clone(), f_types.get(&fn_name).cloned(), None));
                     }
                 }
             }
@@ -12483,7 +16943,7 @@ impl<'a> CodeGenerator<'a> {
         let mut struct_defs_ir = String::new();
 
         for cls in &module.structs_and_classes {
-            let all_fields = collect_inherited_fields(&cls.name, &class_map, &mut HashSet::new());
+            let all_fields = collect_inherited_fields(&cls.name, &class_map, &known_class_names, &mut HashSet::new());
             let mut field_names: Vec<String> = Vec::new();
             let mut f_types: HashMap<String, String> = HashMap::new();
             let mut f_defaults: HashMap<String, Option<String>> = HashMap::new();
@@ -12492,7 +16952,25 @@ impl<'a> CodeGenerator<'a> {
                     field_names.push(f_name.clone());
                 }
                 if let Some(t) = th {
-                    f_types.insert(f_name.clone(), t);
+                    let base_ty = t
+                        .trim()
+                        .trim_start_matches('&')
+                        .trim_start_matches("mut ")
+                        .trim_start_matches('*')
+                        .trim_start_matches("const ")
+                        .split('<')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .trim_end_matches('?')
+                        .trim_end_matches('*')
+                        .trim();
+                    let norm_ty = if known_class_names.contains(base_ty) {
+                        format!("%struct.{}*", base_ty)
+                    } else {
+                        t
+                    };
+                    f_types.insert(f_name.clone(), norm_ty);
                 }
                 f_defaults.insert(f_name, dv);
             }
@@ -12542,8 +17020,12 @@ impl<'a> CodeGenerator<'a> {
         }
 
         let mut class_type_ids_map: HashMap<String, u64> = HashMap::new();
+        let mut class_bases_map: HashMap<String, Vec<String>> = HashMap::new();
         for (cls_idx, cls) in module.structs_and_classes.iter().enumerate() {
             class_type_ids_map.insert(cls.name.clone(), (cls_idx + 1) as u64);
+            if !cls.base_classes.is_empty() {
+                class_bases_map.insert(cls.name.clone(), cls.base_classes.clone());
+            }
         }
 
         let mut method_defining_map: HashMap<(String, String), String> = HashMap::new();
@@ -12781,6 +17263,47 @@ impl<'a> CodeGenerator<'a> {
             }
             extern_fns_map.insert(ext.name, (p_tys, r_ty));
         }
+        // Universal self-hosted bare-metal regex runtime ABI (injected on-demand from `omni_runtime::OMNI_REGEX_IR`)
+        for (re_sym, re_arity, re_ptr_kind) in [
+            ("__omni_regex_compile", 2usize, "i8* (omni_slice)"),
+            ("__omni_regex_search", 2usize, "i8* (omni_slice)"),
+            ("__omni_regex_match", 2usize, "i8* (omni_slice)"),
+            ("__omni_regex_group", 2usize, "i8* (string)"),
+            ("__omni_regex_groups", 1usize, "i8* (omni_slice)"),
+            ("__omni_regex_sub", 3usize, "i8* (string)"),
+        ] {
+            if !known_functions_set.contains(re_sym) && !extern_fns_map.contains_key(re_sym) {
+                extern_fns_map.insert(re_sym.to_string(), (vec![IrType::I64; re_arity], Some(IrType::Ptr)));
+                fn_return_types_map.insert(re_sym.to_string(), IrType::Ptr);
+                fn_return_ptr_kinds_map.insert(re_sym.to_string(), re_ptr_kind.to_string());
+            }
+        }
+        // Universal POSIX TCP + OpenSSL TLS runtime ABI
+        for (tls_sym, tls_arity, tls_ret, tls_pk) in [
+            ("__omni_os_tcp_connect", 2usize, Some(IrType::I64), None),
+            ("__omni_os_socket_send", 2usize, Some(IrType::I64), None),
+            ("__omni_os_socket_recv", 2usize, Some(IrType::Ptr), Some("i8* (string)")),
+            ("__omni_os_socket_close", 1usize, None, None),
+            ("__omni_os_socket_listen", 1usize, Some(IrType::I64), None),
+            ("__omni_os_socket_accept", 1usize, Some(IrType::I64), None),
+            ("__omni_sleep_ms", 1usize, None, None),
+            ("__omni_sleep_s", 1usize, None, None),
+            ("__omni_time_now_ms", 0usize, Some(IrType::I64), None),
+            ("__omni_tls_wrap", 2usize, Some(IrType::Ptr), None),
+            ("__omni_tls_send", 2usize, Some(IrType::I64), None),
+            ("__omni_tls_recv", 2usize, Some(IrType::Ptr), Some("i8* (string)")),
+            ("__omni_tls_close", 2usize, None, None),
+        ] {
+            if !known_functions_set.contains(tls_sym) && !extern_fns_map.contains_key(tls_sym) {
+                extern_fns_map.insert(tls_sym.to_string(), (vec![IrType::I64; tls_arity], tls_ret.clone()));
+                if let Some(rt) = tls_ret {
+                    fn_return_types_map.insert(tls_sym.to_string(), rt);
+                }
+                if let Some(pk) = tls_pk {
+                    fn_return_ptr_kinds_map.insert(tls_sym.to_string(), pk.to_string());
+                }
+            }
+        }
 
         let mut functions_ir = String::new();
         let mut user_emitted_ir = String::new();
@@ -12790,11 +17313,37 @@ impl<'a> CodeGenerator<'a> {
         let mut lbl_counter = 0;
         let mut temp_counter = 0;
 
+        // Collect module-level global bindings from `module.top_level_statements` and `main` body
+        // so functions/methods can read module-scoped constants & compiled objects (e.g. `_URI_RE`).
+        let mut module_globals_map: HashMap<String, String> = HashMap::new();
+        let collect_glob_targets = |stmts: &[Statement], out: &mut HashMap<String, String>| {
+            for s in stmts {
+                let tgt = match s {
+                    Statement::Assign { target, .. } => Some(target.as_str()),
+                    Statement::MapInit { target, .. } => Some(target.as_str()),
+                    Statement::ListInit { target, .. } => Some(target.as_str()),
+                    _ => None,
+                };
+                if let Some(t) = tgt {
+                    if !t.is_empty() && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                        out.entry(t.to_string())
+                            .or_insert_with(|| format!("@__omni_glob_{}", t));
+                    }
+                }
+            }
+        };
+        collect_glob_targets(&module.top_level_statements, &mut module_globals_map);
+        for f in &module.functions {
+            if f.name == "main" || f.name == "__omni_dep_init" {
+                collect_glob_targets(&f.body, &mut module_globals_map);
+            }
+        }
+
         // Reachability analysis for dead-code pruning
         let mut reachable_symbols = HashSet::new();
         Self::harvest_called_symbols(&module.top_level_statements, &mut reachable_symbols);
         for f in &module.functions {
-            if f.name == "main" {
+            if f.name == "main" || f.name == "__omni_dep_init" {
                 reachable_symbols.insert(f.name.clone());
                 Self::harvest_called_symbols(&f.body, &mut reachable_symbols);
             }
@@ -12816,7 +17365,7 @@ impl<'a> CodeGenerator<'a> {
                     let qualified = format!("{}.{}", cls.name, m.name);
                     if reachable_symbols.contains(&m.name)
                         || reachable_symbols.contains(&qualified)
-                        || (m.name == "__init__" && reachable_symbols.contains(&cls.name))
+                        || (matches!(m.name.as_str(), "__init__" | "__str__" | "__repr__") && reachable_symbols.contains(&cls.name))
                     {
                         let before_len = reachable_symbols.len();
                         Self::harvest_called_symbols(&m.body, &mut reachable_symbols);
@@ -12829,8 +17378,12 @@ impl<'a> CodeGenerator<'a> {
         }
 
         // 1-C. Struct & Class Inherent Methods (`i64 @__omni_method_<cls>_<method>(i8*, i64 x max(5, arity))`)
+        let mut emitted_class_methods: HashSet<String> = HashSet::new();
         for cls in &module.structs_and_classes {
             for method in &cls.methods {
+                if !emitted_class_methods.insert(format!("{}.{}", cls.name, method.name)) {
+                    continue;
+                }
                 let skip_count = if method
                     .params
                     .first()
@@ -12856,7 +17409,7 @@ impl<'a> CodeGenerator<'a> {
                 let qualified = format!("{}.{}", cls.name, method.name);
                 let is_reachable = reachable_symbols.contains(&method.name)
                     || reachable_symbols.contains(&qualified)
-                    || (method.name == "__init__" && reachable_symbols.contains(&cls.name));
+                    || (matches!(method.name.as_str(), "__init__" | "__str__" | "__repr__") && reachable_symbols.contains(&cls.name));
 
                 if !is_reachable {
                     functions_ir.push_str(&format!(
@@ -12883,12 +17436,14 @@ impl<'a> CodeGenerator<'a> {
                 scope_tree.class_decorators = class_decorators_map.clone();
                 scope_tree.class_properties = class_properties_map.clone();
                 scope_tree.class_type_ids = class_type_ids_map.clone();
+                scope_tree.class_bases = class_bases_map.clone();
                 scope_tree.c_module_aliases = c_module_aliases_set.clone();
                 scope_tree.valid_extmod_prefixes = valid_extmod_prefixes.clone();
                 scope_tree.has_open_ns_import = has_open_ns_import;
                 scope_tree.enum_variants = enum_variants_map.clone();
                 scope_tree.known_functions = known_functions_set.clone();
                 scope_tree.extern_fns = extern_fns_map.clone();
+                scope_tree.module_globals = module_globals_map.clone();
                 scope_tree.fn_param_defs = fn_param_defs_map.clone();
                 scope_tree.method_param_defs = method_param_defs_map.clone();
                 scope_tree.method_defining_class = method_defining_map.clone();
@@ -12955,7 +17510,12 @@ impl<'a> CodeGenerator<'a> {
                     escalation_depth: 0,
                 });
 
-                let lower_res = self.lower_statements(
+                if Self::body_has_yield(&method.body) {
+                    functions_ir.push_str("  %__omni_gen_out = call i8* @__omni_slice_create(i64 8)\n");
+                    scope_tree.generator_out_ptr = Some("%__omni_gen_out".to_string());
+                }
+
+        let lower_res = self.lower_statements(
                     &method.body,
                     &mut functions_ir,
                     &mut scope_tree,
@@ -12987,7 +17547,14 @@ impl<'a> CodeGenerator<'a> {
                     Ok(custom_ret) => {
                         if !custom_ret {
                             Self::emit_cleanups(&mut functions_ir, &deferred_frees, &mut temp_counter, "Method Exit");
-                            functions_ir.push_str("  ret i64 0\n");
+                            if let Some(ref gen_p) = scope_tree.generator_out_ptr {
+                                functions_ir.push_str(&format!(
+                                    "  call void @__omni_c_return_ptr(i8* {})\n  %gen_ret_exit = ptrtoint i8* {} to i64\n  ret i64 %gen_ret_exit\n",
+                                    gen_p, gen_p
+                                ));
+                            } else {
+                                functions_ir.push_str("  ret i64 0\n");
+                            }
                         }
                         functions_ir.push_str("}\n\n");
                         let hoisted = Self::hoist_allocas(&functions_ir[method_start_len..]);
@@ -13010,7 +17577,119 @@ impl<'a> CodeGenerator<'a> {
                         }
                     }
                 }
+                // Emit bound-method closure adapter (`@__omni_bmethod_<Class>_<Method>`) for first-class `obj.method` references
+                let mut bm_args = Vec::with_capacity(m_arity);
+                for ai in 0..m_arity {
+                    if ai < 6 {
+                        bm_args.push(format!("i64 %a{}", ai));
+                    } else {
+                        bm_args.push("i64 -581005069656919554".to_string());
+                    }
+                }
+                functions_ir.push_str(&format!(
+                    "define i64 @__omni_bmethod_{}_{}(i64 %env_self, i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5) {{\nentry:\n  %sp = inttoptr i64 %env_self to i8*\n  %r = call i64 @__omni_method_{}_{}(i8* %sp, {})\n  ret i64 %r\n}}\n\n",
+                    cls.name, method.name, cls.name, method.name, bm_args.join(", ")
+                ));
             }
+        }
+
+        // 1b. First-class class constructor trampolines (`@__omni_ctor_<Class>`) so classes can be stored in dicts/vars and called dynamically.
+        for cls in &module.structs_and_classes {
+            let n_fields = class_fields_map.get(&cls.name).map(|m| m.len()).unwrap_or(0).max(1);
+            let sz_bytes = (n_fields * 8) as u64;
+            let tid = class_type_ids_map.get(&cls.name).copied().unwrap_or(0);
+            functions_ir.push_str(&format!(
+                "define i64 @__omni_ctor_{}(i64 %arg0, i64 %arg1, i64 %arg2, i64 %arg3, i64 %arg4, i64 %arg5) {{\nentry:\n  %raw = call i8* @__omni_obj_alloc(i64 {}, i64 {})\n  call void @__omni_obj_set_type(i8* %raw, i64 {})\n  %st = bitcast i8* %raw to %struct.{}*\n",
+                cls.name, sz_bytes, tid, tid, cls.name
+            ));
+            // Seed class-body default field values (`scheme = "https"`, `ConnectionCls = HTTPSConnection`, `default_port = 443`, etc.)
+            if let Some(ordered) = class_field_order_map.get(&cls.name) {
+                for (fi, (_fname, _th, dv_opt)) in ordered.iter().enumerate() {
+                    if let Some(ref dv_raw) = dv_opt {
+                        let dv = dv_raw.trim();
+                        let val_expr_opt: Option<(String, String)> = if let Some(iv) = parse_polyglot_i64(dv) {
+                            Some((String::new(), iv.to_string()))
+                        } else if dv == "True" || dv == "true" {
+                            Some((String::new(), "1".to_string()))
+                        } else if dv == "False" || dv == "false" {
+                            Some((String::new(), "0".to_string()))
+                        } else if is_null_literal(dv) {
+                            Some((String::new(), OMNI_NULL_SENTINEL.to_string()))
+                        } else if dv.len() >= 2
+                            && ((dv.starts_with('"') && dv.ends_with('"')) || (dv.starts_with('\'') && dv.ends_with('\'')))
+                        {
+                            let lit = &dv[1..dv.len() - 1];
+                            Self::intern_string(&mut string_constants, &mut cur_str_idx, lit);
+                            if let Some((cname, clen)) = Self::find_string_constant(&string_constants, lit) {
+                                let p = format!("%df_sp_{}", fi);
+                                let i = format!("%df_si_{}", fi);
+                                Some((
+                                    format!(
+                                        "  {} = getelementptr inbounds [{} x i8], [{} x i8]* {}, i64 0, i64 0\n  {} = ptrtoint i8* {} to i64\n",
+                                        p, clen, clen, cname, i, p
+                                    ),
+                                    i,
+                                ))
+                            } else {
+                                None
+                            }
+                        } else {
+                            let tail = dv.rsplit('.').next().unwrap_or(dv).trim();
+                            if class_fields_map.contains_key(tail) {
+                                let p = format!("%df_cp_{}", fi);
+                                let i = format!("%df_ci_{}", fi);
+                                Some((
+                                    format!(
+                                        "  {} = bitcast i64 (i64, i64, i64, i64, i64, i64)* @__omni_ctor_{} to i8*\n  {} = ptrtoint i8* {} to i64\n",
+                                        p, tail, i, p
+                                    ),
+                                    i,
+                                ))
+                            } else if module_globals_map.contains_key(tail) {
+                                let g = format!("%df_gl_{}", fi);
+                                Some((format!("  {} = load i64, i64* @__omni_glob_{}\n", g, tail), g))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some((prep, vreg)) = val_expr_opt {
+                            functions_ir.push_str(&prep);
+                            functions_ir.push_str(&format!(
+                                "  %dfg_{0} = getelementptr inbounds %struct.{1}, %struct.{1}* %st, i32 0, i32 {0}\n  store i64 {2}, i64* %dfg_{0}\n",
+                                fi, cls.name, vreg
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some(init_cls) = method_defining_map.get(&(cls.name.clone(), "__init__".to_string())) {
+                let m_arity = method_param_defs_map
+                    .get(&(init_cls.clone(), "__init__".to_string()))
+                    .map(|p| p.len())
+                    .unwrap_or(5)
+                    .max(5);
+                let mut init_args = Vec::with_capacity(m_arity);
+                for ai in 0..m_arity {
+                    if ai < 6 {
+                        init_args.push(format!("i64 %arg{}", ai));
+                    } else {
+                        init_args.push("i64 -581005069656919554".to_string());
+                    }
+                }
+                functions_ir.push_str(&format!(
+                    "  %_init_r = call i64 @__omni_method_{}___init__(i8* %raw, {})\n",
+                    init_cls,
+                    init_args.join(", ")
+                ));
+            } else {
+                for fi in 0..n_fields.min(6) {
+                    functions_ir.push_str(&format!(
+                        "  %fg_{0} = getelementptr inbounds %struct.{1}, %struct.{1}* %st, i32 0, i32 {0}\n  %un_{0} = icmp eq i64 %arg{0}, -581005069656919554\n  %fv_{0} = select i1 %un_{0}, i64 0, i64 %arg{0}\n  store i64 %fv_{0}, i64* %fg_{0}\n",
+                        fi, cls.name
+                    ));
+                }
+            }
+            functions_ir.push_str("  call void @__omni_c_return_ptr(i8* %raw)\n  %p64 = ptrtoint i8* %raw to i64\n  ret i64 %p64\n}\n\n");
         }
 
         // 2. Functions (namespaced as `i64 @__omni_fn_<name>(i64 x max(6, arity))` or `i32 @__omni_fn_main(i8*, i64)`)
@@ -13080,12 +17759,14 @@ impl<'a> CodeGenerator<'a> {
             scope_tree.class_decorators = class_decorators_map.clone();
             scope_tree.class_properties = class_properties_map.clone();
             scope_tree.class_type_ids = class_type_ids_map.clone();
+            scope_tree.class_bases = class_bases_map.clone();
             scope_tree.c_module_aliases = c_module_aliases_set.clone();
             scope_tree.valid_extmod_prefixes = valid_extmod_prefixes.clone();
             scope_tree.has_open_ns_import = has_open_ns_import;
             scope_tree.enum_variants = enum_variants_map.clone();
             scope_tree.known_functions = known_functions_set.clone();
             scope_tree.extern_fns = extern_fns_map.clone();
+            scope_tree.module_globals = module_globals_map.clone();
             scope_tree.fn_param_defs = fn_param_defs_map.clone();
             scope_tree.method_param_defs = method_param_defs_map.clone();
             scope_tree.method_defining_class = method_defining_map.clone();
@@ -13194,7 +17875,18 @@ impl<'a> CodeGenerator<'a> {
                 escalation_depth: 0,
             });
 
-            let lower_res = self.lower_statements(
+            if func.name == "main" && known_functions_set.contains("__omni_dep_init") {
+                functions_ir.push_str(
+                    "  %__dep_init_ret = call i64 @__omni_fn___omni_dep_init(i64 -581005069656919554, i64 -581005069656919554, i64 -581005069656919554, i64 -581005069656919554, i64 -581005069656919554, i64 -581005069656919554)\n",
+                );
+            }
+
+            if func.name != "main" && Self::body_has_yield(&func.body) {
+                functions_ir.push_str("  %__omni_gen_out = call i8* @__omni_slice_create(i64 8)\n");
+                scope_tree.generator_out_ptr = Some("%__omni_gen_out".to_string());
+            }
+
+        let lower_res = self.lower_statements(
                 &func.body,
                 &mut functions_ir,
                 &mut scope_tree,
@@ -13226,6 +17918,11 @@ impl<'a> CodeGenerator<'a> {
                         Self::emit_cleanups(&mut functions_ir, &deferred_frees, &mut temp_counter, "Function Exit");
                         if func.name == "main" {
                             functions_ir.push_str("  ret i32 0\n");
+                        } else if let Some(ref gen_p) = scope_tree.generator_out_ptr {
+                            functions_ir.push_str(&format!(
+                                "  call void @__omni_c_return_ptr(i8* {})\n  %gen_ret_exit = ptrtoint i8* {} to i64\n  ret i64 %gen_ret_exit\n",
+                                gen_p, gen_p
+                            ));
                         } else {
                             functions_ir.push_str("  ret i64 0\n");
                         }
@@ -13274,7 +17971,10 @@ impl<'a> CodeGenerator<'a> {
         let lifted_clos = self.lifted_closures_ir.borrow().clone();
         if !lifted_clos.is_empty() {
             functions_ir.push_str(&lifted_clos);
-            user_emitted_ir.push_str(&lifted_clos);
+        }
+        let user_lifted_clos = self.user_lifted_closures_ir.borrow().clone();
+        if !user_lifted_clos.is_empty() {
+            user_emitted_ir.push_str(&user_lifted_clos);
         }
         {
             let vd_map = self.vdispatch_emitted.borrow();
@@ -13300,10 +18000,12 @@ impl<'a> CodeGenerator<'a> {
         synth_scope.class_decorators = class_decorators_map.clone();
         synth_scope.class_properties = class_properties_map.clone();
         synth_scope.class_type_ids = class_type_ids_map.clone();
+        synth_scope.class_bases = class_bases_map.clone();
         synth_scope.method_defining_class = method_defining_map.clone();
         synth_scope.method_param_defs = method_param_defs_map.clone();
         synth_scope.known_functions = known_functions_set.clone();
         synth_scope.extern_fns = extern_fns_map.clone();
+        synth_scope.module_globals = module_globals_map.clone();
         synth_scope.fn_param_defs = fn_param_defs_map.clone();
         synth_scope.fn_return_types = fn_return_types_map.clone();
         synth_scope.fn_return_ptr_kinds = fn_return_ptr_kinds_map.clone();
@@ -13408,7 +18110,7 @@ impl<'a> CodeGenerator<'a> {
                         .or_else(|| sym.strip_prefix("__omni_extmod_"))
                         .unwrap_or(&sym);
                     let (ext_rec, ext_mth) = ext_tail.split_once("__").unwrap_or((ext_tail, ""));
-                    if module.imports.is_empty() {
+                    if module.imports.is_empty() && !self.open_inference {
                         anyhow::bail!(
                             "[OMNIC SEMANTIC ERROR] Undefined module or foreign call '{}.{}' (module declares 0 imports)",
                             ext_rec,
@@ -13444,22 +18146,35 @@ impl<'a> CodeGenerator<'a> {
                 && sym != "exit"
                 && sym != "strcmp"
                 && !runtime_headers.contains(&format!("@{}(", sym))
-                && !known_functions_set.contains(&sym)
                 && !functions_ir.contains(&format!("define i64 @{}(", sym))
                 && !functions_ir.contains(&format!("define i32 @{}(", sym))
                 && !dynamic_declarations.iter().any(|d| d.contains(&format!("@{}(", sym)))
             {
-                if let Some((param_tys, ret_ty)) = extern_fns_map.get(&sym) {
-                    let ret_llvm = match ret_ty {
-                        Some(IrType::Ptr) => "i8*",
-                        Some(IrType::F64) => "double",
-                        None => "void",
-                        Some(IrType::I32) => "i32",
-                        Some(IrType::I1) => "i1",
-                        Some(_) => "i64",
-                    };
-                    let params_llvm = vec!["i64"; param_tys.len()].join(", ");
-                    dynamic_declarations.insert(format!("declare {} @{}({})", ret_llvm, sym, params_llvm));
+                if known_functions_set.contains(&sym) {
+                    if functions_ir.contains(&format!("define i64 @__omni_fn_{}(", sym)) {
+                        missing_omni_stubs.push(format!(
+                            "define weak i64 @{}(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5) {{\nentry:\n  %r = call i64 @__omni_fn_{}(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5)\n  ret i64 %r\n}}\n\n",
+                            sym, sym
+                        ));
+                    } else if !user_emitted_ir.contains(&format!("@{}(", sym)) {
+                        missing_omni_stubs.push(format!(
+                            "define weak i64 @{}(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5) {{\nentry:\n  ret i64 %a0\n}}\n\n",
+                            sym
+                        ));
+                    }
+                } else if let Some((param_tys, ret_ty)) = extern_fns_map.get(&sym) {
+                    if !sym.starts_with("__omni_regex_") {
+                        let ret_llvm = match ret_ty {
+                            Some(IrType::Ptr) => "i8*",
+                            Some(IrType::F64) => "double",
+                            None => "void",
+                            Some(IrType::I32) => "i32",
+                            Some(IrType::I1) => "i1",
+                            Some(_) => "i64",
+                        };
+                        let params_llvm = vec!["i64"; param_tys.len()].join(", ");
+                        dynamic_declarations.insert(format!("declare {} @{}({})", ret_llvm, sym, params_llvm));
+                    }
                 } else if NATIVE_C_LIB_I64_FNS.contains(&sym.as_str()) {
                     dynamic_declarations.insert(format!("declare i64 @{}(...)", sym));
                 } else if NATIVE_C_LIB_FNS.contains(&sym.as_str()) {
@@ -13484,6 +18199,22 @@ impl<'a> CodeGenerator<'a> {
                     missing_omni_stubs.push(
                         "define weak i64 @divmod(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5) {\nentry:\n  %z = icmp eq i64 %a1, 0\n  %d = select i1 %z, i64 1, i64 %a1\n  %q = sdiv i64 %a0, %d\n  %m = srem i64 %a0, %d\n  %s = call i8* @__omni_slice_create(i64 2)\n  call void @__omni_slice_append(i8* %s, i64 %q)\n  call void @__omni_slice_append(i8* %s, i64 %m)\n  call void @__omni_c_return_ptr(i8* %s)\n  %r = ptrtoint i8* %s to i64\n  ret i64 %r\n}\n\n".to_string()
                     );
+                } else if matches!(sym.as_str(), "list" | "tuple" | "set") {
+                    missing_omni_stubs.push(format!(
+                        "define weak i64 @{}(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5) {{\nentry:\n  %u = icmp eq i64 %a0, -581005069656919554\n  %z = icmp eq i64 %a0, 0\n  %empty = or i1 %u, %z\n  br i1 %empty, label %mk, label %pass\nmk:\n  %s = call i8* @__omni_slice_create(i64 4)\n  call void @__omni_c_return_ptr(i8* %s)\n  %sp = ptrtoint i8* %s to i64\n  ret i64 %sp\npass:\n  ret i64 %a0\n}}\n\n",
+                        sym
+                    ));
+                } else if sym == "dict" {
+                    missing_omni_stubs.push(
+                        "define weak i64 @dict(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5) {\nentry:\n  %u = icmp eq i64 %a0, -581005069656919554\n  %z = icmp eq i64 %a0, 0\n  %empty = or i1 %u, %z\n  br i1 %empty, label %mk, label %pass\nmk:\n  %m = call i8* @__omni_map_create()\n  call void @__omni_c_return_ptr(i8* %m)\n  %mp = ptrtoint i8* %m to i64\n  ret i64 %mp\npass:\n  ret i64 %a0\n}\n\n".to_string()
+                    );
+                } else if let Some(c_proto) = import_chain.iter().find_map(|imp| {
+                    imp.strip_prefix("__OMNI_C_SYM__:")
+                        .and_then(|rest| rest.split_once(':'))
+                        .filter(|(n, _)| *n == sym)
+                        .map(|(_, p)| p.trim().to_string())
+                }) {
+                    dynamic_declarations.insert(format!("declare {}", c_proto));
                 } else if local_foreign_syms.contains(&sym) || has_unaliased_c_import {
                     missing_omni_stubs.push(format!(
                         "define weak i64 @{}(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5) {{\nentry:\n  ret i64 %a0\n}}\n\n",
@@ -13515,6 +18246,20 @@ impl<'a> CodeGenerator<'a> {
                         sym
                     ));
                 }
+            }
+        }
+        let tramp_re = regex::Regex::new(r"@(__omni_trampoline_[a-zA-Z0-9_.]+)").unwrap();
+        let mut seen_tramps = std::collections::HashSet::new();
+        for cap in tramp_re.captures_iter(&functions_ir) {
+            let tsym = cap[1].to_string();
+            if seen_tramps.insert(tsym.clone())
+                && !functions_ir.contains(&format!("define void @{}(", tsym))
+                && !functions_ir.contains(&format!("define weak void @{}(", tsym))
+            {
+                missing_omni_stubs.push(format!(
+                    "define weak void @{}(i8* %raw_arg) {{\nentry:\n  ret void\n}}\n\n",
+                    tsym
+                ));
             }
         }
         for stub in missing_omni_stubs {
@@ -13557,6 +18302,13 @@ impl<'a> CodeGenerator<'a> {
                 "{} = private unnamed_addr constant [{} x i8] c\"{}\\00\", align 1\n",
                 const_name, len, llvm_escaped
             ));
+        }
+        if !module_globals_map.is_empty() {
+            let mut sorted_globs: Vec<&String> = module_globals_map.values().collect();
+            sorted_globs.sort();
+            for gsym in sorted_globs {
+                ir.push_str(&format!("{} = internal global i64 0, align 8\n", gsym));
+            }
         }
         ir.push_str("\n");
 
@@ -13613,6 +18365,13 @@ impl<'a> CodeGenerator<'a> {
         }
 
         ir.push_str("}\n");
+
+        // On-demand injection of self-hosted bare-metal Thompson-PikeVM regex engine IR
+        if ir.contains("@__omni_regex_") && !ir.contains("define i8* @__omni_regex_compile(") {
+            ir.push('\n');
+            ir.push_str(omni_runtime::OMNI_REGEX_IR);
+            ir.push('\n');
+        }
 
         let sem_errs = self.pending_semantic_errors.borrow();
         if !sem_errs.is_empty() {

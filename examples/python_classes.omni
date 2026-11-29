@@ -23,7 +23,7 @@ class ScopedResource:
         return self.tag + bonus
 
 def main():
-    c = Counter(10)
+    Counter c = Counter(10)
     v1 = c.increment(5)
     print(f"Counter after increment: {}", v1)
     step_val = c.step

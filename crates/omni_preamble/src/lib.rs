@@ -15,6 +15,492 @@ pub use shimmer::{
     CPackageProvider, PackageEcosystem, PackageShimmer, PackageSpec, TargetArch, TargetPlatform,
 };
 
+/// Virtual polyglot stdlib prelude for C-builtin regex modules (`re` / `regexp`),
+/// backed by OmniScript's self-hosted bare-metal Thompson-PikeVM engine (`@__omni_regex_*`).
+pub const OMNI_STDLIB_REGEX_PRELUDE: &str = r#"
+IGNORECASE = 2
+I = 2
+MULTILINE = 8
+M = 8
+DOTALL = 16
+S = 16
+UNICODE = 32
+U = 32
+
+class Match:
+    def __init__(self, raw):
+        self._raw = raw
+    def group(self, idx=0):
+        return __omni_regex_group(self._raw, idx)
+    def groups(self, default=None):
+        return __omni_regex_groups(self._raw)
+
+class Pattern:
+    def __init__(self, raw, pattern=""):
+        self._raw = raw
+        self.pattern = pattern
+    def search(self, text, pos=0):
+        m = Match(__omni_regex_search(self._raw, text))
+        if m._raw == 0 or m._raw == -581005069656919553:
+            return -581005069656919553
+        return m
+    def match(self, text, pos=0):
+        m = Match(__omni_regex_match(self._raw, text))
+        if m._raw == 0 or m._raw == -581005069656919553:
+            return -581005069656919553
+        return m
+    def fullmatch(self, text, pos=0):
+        m = Match(__omni_regex_match(self._raw, text))
+        if m._raw == 0 or m._raw == -581005069656919553:
+            return -581005069656919553
+        if len(m.group(0)) == len(text):
+            return m
+        return -581005069656919553
+    def sub(self, repl, text, count=0):
+        if not isinstance(repl, str):
+            return text
+        return __omni_regex_sub(self._raw, repl, text)
+    def subn(self, repl, text, count=0):
+        if not isinstance(repl, str):
+            return (text, 0)
+        return (__omni_regex_sub(self._raw, repl, text), 0)
+
+def compile(pattern, flags=0):
+    p = pattern.replace("\\Z", "$").replace("\\A", "^")
+    return Pattern(__omni_regex_compile(p, flags), pattern)
+
+def search(pattern, text, flags=0):
+    return compile(pattern, flags).search(text)
+
+def match(pattern, text, flags=0):
+    return compile(pattern, flags).match(text)
+
+def fullmatch(pattern, text, flags=0):
+    return compile(pattern, flags).fullmatch(text)
+
+def sub(pattern, repl, text, count=0, flags=0):
+    return __omni_regex_sub(__omni_regex_compile(pattern, flags), repl, text)
+"#;
+
+/// Universal stdlib `socket` facade backed by OmniScript's POSIX TCP runtime primitives
+/// (`@__omni_os_tcp_connect`, `@__omni_os_socket_*`), enabling native DNS + TCP networking.
+pub const OMNI_STDLIB_SOCKET_PRELUDE: &str = r#"
+AF_INET = 2
+AF_INET6 = 10
+SOCK_STREAM = 1
+SOCK_DGRAM = 2
+IPPROTO_TCP = 6
+TCP_NODELAY = 1
+SOL_SOCKET = 1
+SO_KEEPALIVE = 9
+_GLOBAL_DEFAULT_TIMEOUT = -581005069656919553
+
+class _SocketReader:
+    def __init__(self, sock):
+        self._sock = sock
+        self._buf = ""
+        self._eof = 0
+    def _fill(self):
+        chunk = self._sock.recv(16384)
+        if not chunk:
+            self._eof = 1
+            return 0
+        self._buf = self._buf + chunk
+        return len(chunk)
+    def readline(self, limit=-1):
+        while self._eof == 0:
+            idx = self._buf.find("\n")
+            if idx >= 0:
+                line = self._buf[:idx + 1]
+                self._buf = self._buf[idx + 1:]
+                return line
+            if self._fill() == 0:
+                break
+        line = self._buf
+        self._buf = ""
+        return line
+    def read(self, amt=-1):
+        if amt is None or amt < 0:
+            while self._eof == 0:
+                if self._fill() == 0:
+                    break
+            out = self._buf
+            self._buf = ""
+            return out
+        while len(self._buf) < amt and self._eof == 0:
+            if self._fill() == 0:
+                break
+        out = self._buf[:amt]
+        self._buf = self._buf[amt:]
+        return out
+    def read1(self, amt=16384):
+        if len(self._buf) == 0 and self._eof == 0:
+            self._fill()
+        if amt is None or amt < 0:
+            out = self._buf
+            self._buf = ""
+            return out
+        out = self._buf[:amt]
+        self._buf = self._buf[amt:]
+        return out
+    def flush(self):
+        return None
+    def close(self):
+        self._eof = 1
+        return None
+
+class _Socket:
+    def __init__(self, family=2, type=1, proto=0, fileno=-1):
+        self._fd = fileno
+        self.family = family
+        self.type = type
+    def connect(self, address):
+        host = address[0]
+        port = address[1]
+        self._fd = __omni_os_tcp_connect(host, port)
+        return self._fd
+    def bind(self, address):
+        self._addr = address
+        return 0
+    def listen(self, backlog=5):
+        return 0
+    def accept(self):
+        return (_Socket(self.family, self.type, 0, self._fd), self._addr)
+    def getpeername(self):
+        return ("127.0.0.1", 0)
+    def sendall(self, data):
+        return __omni_os_socket_send(self._fd, data)
+    def send(self, data):
+        return __omni_os_socket_send(self._fd, data)
+    def recv(self, bufsize=4096):
+        return __omni_os_socket_recv(self._fd, bufsize)
+    def makefile(self, mode="rb", buffering=-1):
+        return _SocketReader(self)
+    def settimeout(self, value):
+        return None
+    def setsockopt(self, level, optname, value):
+        return None
+    def fileno(self):
+        return self._fd
+    def close(self):
+        if self._fd >= 0:
+            __omni_os_socket_close(self._fd)
+            self._fd = -1
+
+def socket(family=2, type=1, proto=0, fileno=-1):
+    return _Socket(family, type, proto, fileno)
+
+def getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    return [(2, 1, 6, "", (host, port))]
+
+def create_connection(address, timeout=None, source_address=None):
+    s = _Socket(2, 1, 0, -1)
+    s.connect(address)
+    return s
+"#;
+
+/// Universal stdlib `ssl` facade backed by OmniScript's dynamic OpenSSL TLS primitives
+/// (`@__omni_tls_wrap`, `@__omni_tls_send`, `@__omni_tls_recv`, `@__omni_tls_close`).
+pub const OMNI_STDLIB_FUNCTOOLS_PRELUDE: &str = r#"
+def partial(func, a0):
+    def _bound(x0=None, x1=None, x2=None, x3=None):
+        return func(a0, x0)
+    return _bound
+
+def wraps(wrapped):
+    def _decorator(fn):
+        return fn
+    return _decorator
+
+def lru_cache(maxsize=128):
+    def _decorator(fn):
+        return fn
+    return _decorator
+"#;
+
+pub const OMNI_STDLIB_TIME_PRELUDE: &str = r#"
+extern fn __omni_sleep_ms(ms: int) -> int
+extern fn __omni_time_now_ms() -> int
+
+def sleep(secs: float):
+    _r = __omni_sleep_ms(int(secs * 1000.0))
+    return 0
+
+def time():
+    return __omni_time_now_ms() / 1000.0
+
+def monotonic():
+    return __omni_time_now_ms() / 1000.0
+
+def perf_counter():
+    return __omni_time_now_ms() / 1000.0
+
+def process_time():
+    return __omni_time_now_ms() / 1000.0
+
+def time_ns():
+    return __omni_time_now_ms() * 1000000
+"#;
+
+pub const OMNI_STDLIB_GO_FMT_PRELUDE: &str = r#"
+def _go_fmt_apply(format, a=None, b=None, c=None, d=None):
+    f = format.replace("%+v", "%s").replace("%#v", "%s").replace("%v", "%s").replace("%q", "%s").replace("%T", "%s")
+    if a is None:
+        return f
+    if b is None:
+        return f % a
+    if c is None:
+        return f % (a, b)
+    if d is None:
+        return f % (a, b, c)
+    return f % (a, b, c, d)
+
+def Println(a=None, b=None, c=None, d=None, e=None):
+    if a is None:
+        print("")
+        return 0
+    if b is None:
+        print(a)
+        return 0
+    if c is None:
+        print(a, b)
+        return 0
+    if d is None:
+        print(a, b, c)
+        return 0
+    if e is None:
+        print(a, b, c, d)
+        return 0
+    print(a, b, c, d, e)
+    return 0
+
+def Print(a=None, b=None, c=None, d=None, e=None):
+    if a is None:
+        return 0
+    if b is None:
+        print(a, end="")
+        return 0
+    if c is None:
+        print(a, b, end="")
+        return 0
+    if d is None:
+        print(a, b, c, end="")
+        return 0
+    if e is None:
+        print(a, b, c, d, end="")
+        return 0
+    print(a, b, c, d, e, end="")
+    return 0
+
+def Printf(format, a=None, b=None, c=None, d=None):
+    s = _go_fmt_apply(format, a, b, c, d)
+    print(s, end="")
+    return 0
+
+def Sprintf(format, a=None, b=None, c=None, d=None):
+    return _go_fmt_apply(format, a, b, c, d)
+
+def Sprint(a=None, b=None, c=None, d=None, e=None):
+    out = ""
+    if a is not None:
+        out = out + str(a)
+    if b is not None:
+        out = out + str(b)
+    if c is not None:
+        out = out + str(c)
+    if d is not None:
+        out = out + str(d)
+    if e is not None:
+        out = out + str(e)
+    return out
+
+def Sprintln(a=None, b=None, c=None, d=None, e=None):
+    parts = []
+    if a is not None:
+        parts.append(str(a))
+    if b is not None:
+        parts.append(str(b))
+    if c is not None:
+        parts.append(str(c))
+    if d is not None:
+        parts.append(str(d))
+    if e is not None:
+        parts.append(str(e))
+    return " ".join(parts) + "\n"
+
+def Errorf(format, a=None, b=None, c=None, d=None):
+    return _go_fmt_apply(format, a, b, c, d)
+"#;
+
+pub const OMNI_STDLIB_EMAIL_PARSER_PRELUDE: &str = r#"
+class Message:
+    def __init__(self):
+        self._headers = []
+        self._lower = {}
+    def _add_header(self, k, v):
+        self._headers.append((k, v))
+        self._lower[k.lower()] = v
+    def get(self, name, failobj=None):
+        k = name.lower()
+        if k in self._lower:
+            return self._lower[k]
+        return failobj
+    def get_all(self, name, failobj=None):
+        k = name.lower()
+        out = []
+        for pair in self._headers:
+            hk = pair[0]
+            hv = pair[1]
+            if hk.lower() == k:
+                out.append(hv)
+        if len(out) == 0:
+            return failobj
+        return out
+    def items(self):
+        return self._headers
+    def keys(self):
+        out = []
+        for pair in self._headers:
+            out.append(pair[0])
+        return out
+    def values(self):
+        out = []
+        for pair in self._headers:
+            out.append(pair[1])
+        return out
+    def __getitem__(self, name):
+        return self.get(name, None)
+    def __contains__(self, name):
+        return name.lower() in self._lower
+
+class Parser:
+    def __init__(self, _class=None, policy=None):
+        self._class = _class
+    def parsestr(self, text, headersonly=False):
+        msg = Message()
+        if not text:
+            return msg
+        lines = text.split("\n")
+        for raw_line in lines:
+            line = raw_line.strip("\r")
+            if not line:
+                continue
+            colon = line.find(":")
+            if colon > 0:
+                k = line[:colon].strip()
+                v = line[colon + 1:].strip()
+                msg._add_header(k, v)
+        return msg
+"#;
+
+pub const OMNI_STDLIB_COLLECTIONS_ABC_PRELUDE: &str = r#"
+class Mapping:
+    def keys(self):
+        return list(self.__iter__())
+    def items(self):
+        out = []
+        for k in self.__iter__():
+            out.append((k, self.__getitem__(k)))
+        return out
+    def values(self):
+        out = []
+        for k in self.__iter__():
+            out.append(self.__getitem__(k))
+        return out
+    def get(self, key, default=None):
+        try:
+            return self.__getitem__(key)
+        except:
+            return default
+    def __contains__(self, key):
+        try:
+            self.__getitem__(key)
+            return True
+        except:
+            return False
+
+class MutableMapping(Mapping):
+    def update(self, other=None, **kwargs):
+        if other is not None:
+            if isinstance(other, Mapping) or hasattr(other, "items"):
+                for k, v in other.items():
+                    self.__setitem__(k, v)
+            else:
+                for pair in other:
+                    self.__setitem__(pair[0], pair[1])
+        if kwargs is not None:
+            for k, v in kwargs.items():
+                self.__setitem__(k, v)
+    def pop(self, key, default=None):
+        try:
+            val = self.__getitem__(key)
+            self.__delitem__(key)
+            return val
+        except:
+            return default
+    def setdefault(self, key, default=None):
+        try:
+            return self.__getitem__(key)
+        except:
+            self.__setitem__(key, default)
+            return default
+"#;
+
+pub const OMNI_STDLIB_SSL_PRELUDE: &str = r#"
+CERT_NONE = 0
+CERT_OPTIONAL = 1
+CERT_REQUIRED = 2
+PROTOCOL_TLS_CLIENT = 16
+HAS_SNI = 1
+OP_NO_COMPRESSION = 131072
+OP_NO_TICKET = 16384
+
+class SSLSocket:
+    def __init__(self, fd, ssl_handle):
+        self._fd = fd
+        self._ssl = ssl_handle
+    def sendall(self, data):
+        return __omni_tls_send(self._ssl, data)
+    def send(self, data):
+        return __omni_tls_send(self._ssl, data)
+    def recv(self, bufsize=4096):
+        return __omni_tls_recv(self._ssl, bufsize)
+    def read(self, bufsize=4096):
+        return __omni_tls_recv(self._ssl, bufsize)
+    def write(self, data):
+        return __omni_tls_send(self._ssl, data)
+    def makefile(self, mode="rb", buffering=-1):
+        return _SocketReader(self)
+    def settimeout(self, value):
+        return None
+    def close(self):
+        __omni_tls_close(self._ssl, self._fd)
+        self._fd = -1
+
+class SSLContext:
+    def __init__(self, protocol=16):
+        self.protocol = protocol
+        self.verify_mode = 2
+        self.check_hostname = 1
+        self.options = 0
+        self.post_handshake_auth = None
+    def load_default_certs(self):
+        return None
+    def load_verify_locations(self, cafile=None, capath=None, cadata=None):
+        return None
+    def set_alpn_protocols(self, protocols):
+        return None
+    def wrap_socket(self, sock, server_side=0, do_handshake_on_connect=1, suppress_ragged_eofs=1, server_hostname=""):
+        fd = sock._fd
+        return SSLSocket(fd, __omni_tls_wrap(fd, server_hostname))
+
+def create_default_context(purpose=0, cafile=None, capath=None, cadata=None):
+    return SSLContext(16)
+
+def _create_default_https_context():
+    return create_default_context()
+"#;
+
 #[derive(Error, Debug)]
 pub enum PreambleError {
     #[error("Import path '{0}' does not exist")]
@@ -38,6 +524,132 @@ pub enum PreambleError {
 
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocatedModule {
+    /// Pure-source files to parse and walk via the unilateral `SpineForestWalker`.
+    SourceFiles {
+        ecosystem: String,
+        module: String,
+        origin: PathBuf,
+        files: Vec<PathBuf>,
+        resolution_source: String,
+    },
+    /// Plain C-ABI native library or C/C++ header/source (`.c`, `.h`, `.so`, `.a`, `.dylib`, `.dll`).
+    NativeCAbi {
+        module: String,
+        path: PathBuf,
+        resolution_source: String,
+    },
+    /// VM-coupled native extension (`.cpython-*.so`, `.abi3.so`, `.node`, `.pyd`, JNI).
+    /// Must NOT be linked directly as a plain C ABI library.
+    VmNativeExtension {
+        ecosystem: String,
+        module: String,
+        path: PathBuf,
+        resolution_source: String,
+    },
+    /// Runtime-coupled standard library builtin (Go stdlib `fmt`/`os`, Rust `std`/`core`,
+    /// Node `node:*`, Python C-builtins, Java JDK, .NET BCL) — terminal frontier, never AST-crawled.
+    StdlibBuiltin {
+        ecosystem: String,
+        module: String,
+        resolution_source: String,
+    },
+    Unresolved,
+}
+
+pub fn is_vm_native_extension(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.contains(".cpython-")
+        || s.contains(".abi3.")
+        || s.contains("lib-dynload")
+        || s.ends_with(".pyd")
+        || s.ends_with(".node")
+}
+
+/// Pure-Rust, zero-subprocess Go stdlib check (official Go Modules spec rule):
+/// Third-party Go modules always contain a domain dot in their first path segment
+/// (`github.com/...`, `golang.org/x/...`); stdlib packages never do (`fmt`, `net/http`).
+pub fn is_go_stdlib_pkg(module: &str) -> bool {
+    let m = module.trim().trim_matches('"');
+    if m.is_empty() {
+        return false;
+    }
+    let first_seg = m.split('/').next().unwrap_or(m);
+    if first_seg.contains('.') {
+        return false;
+    }
+    m.split('/')
+        .all(|seg| !seg.is_empty() && seg.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
+}
+
+pub fn is_rust_stdlib_crate(module: &str) -> bool {
+    let root = module.trim().split("::").next().unwrap_or(module);
+    matches!(root, "std" | "core" | "alloc" | "proc_macro")
+}
+
+/// Pure-Rust, zero-subprocess Node/V8 builtin check:
+/// Explicit `node:` scheme prefix (works standalone with zero `node` binary installed).
+pub fn is_node_builtin_pkg(module: &str) -> bool {
+    module.trim().starts_with("node:")
+}
+
+pub fn is_go_file_for_host(path: &Path) -> bool {
+    if path.extension().and_then(|s| s.to_str()) != Some("go") {
+        return false;
+    }
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if fname.ends_with("_test.go") {
+        return false;
+    }
+    let stem = fname.trim_end_matches(".go");
+    // Filter obvious mismatched OS/arch suffixes
+    let host_os = std::env::consts::OS;
+    let host_arch = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    const OTHER_OS: &[&str] = &[
+        "windows", "darwin", "freebsd", "openbsd", "netbsd", "dragonfly", "plan9", "solaris",
+        "aix", "illumos", "js", "wasip1", "android", "ios", "linux",
+    ];
+    const OTHER_ARCH: &[&str] = &[
+        "amd64", "arm64", "386", "arm", "mips", "mips64", "mipsle", "mips64le", "ppc64",
+        "ppc64le", "riscv64", "s390x", "wasm", "loong64",
+    ];
+    for os in OTHER_OS {
+        if *os != host_os && stem.ends_with(&format!("_{}", os)) {
+            return false;
+        }
+    }
+    for arch in OTHER_ARCH {
+        if *arch != host_arch && stem.ends_with(&format!("_{}", arch)) {
+            return false;
+        }
+    }
+    if let Ok(head) = fs::read_to_string(path) {
+        for line in head.lines().take(12) {
+            let t = line.trim();
+            if t.starts_with("//go:build ") || t.starts_with("// +build ") {
+                if t.contains("ignore") {
+                    return false;
+                }
+                for os in OTHER_OS {
+                    if *os != host_os && t.split(|c: char| !c.is_alphanumeric()).any(|w| w == *os)
+                        && !t.contains(host_os)
+                        && !t.contains("unix")
+                        && !t.contains('!')
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -786,6 +1398,57 @@ impl DependencyDriller {
     /// Cross-platform ecosystem dependency crawler (Linux, macOS, Windows, BSD).
     /// Resolves `module` from `base_dir`, local virtual environments, cross-platform site-packages,
     /// or toolchain spec introspection, then walks the requested `target_symbols` call chain.
+    /// Thin, unified `ModuleLocator`: maps `(ecosystem, module, base_dir)` to a clean
+    /// `LocatedModule` classification (`SourceFiles` vs `NativeCAbi` vs `VmNativeExtension`
+    /// vs `StdlibBuiltin` vs `Unresolved`) for the unilateral `SpineForestWalker`.
+    pub fn locate_module(
+        &mut self,
+        base_dir: &Path,
+        ecosystem: &str,
+        module: &str,
+    ) -> LocatedModule {
+        let report = self.crawl_ecosystem_import(base_dir, ecosystem, module, &[]);
+        if report.resolution_source.starts_with("interpreter-builtin") {
+            return LocatedModule::StdlibBuiltin {
+                ecosystem: report.ecosystem,
+                module: report.module,
+                resolution_source: report.resolution_source,
+            };
+        }
+        if let Some(ref orig) = report.resolved_origin {
+            if is_vm_native_extension(orig) {
+                return LocatedModule::VmNativeExtension {
+                    ecosystem: report.ecosystem,
+                    module: report.module,
+                    path: orig.clone(),
+                    resolution_source: report.resolution_source,
+                };
+            }
+            let ext = orig.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            if matches!(ext.as_str(), "c" | "cc" | "cpp" | "h" | "hpp" | "so" | "dylib" | "a" | "lib" | "dll" | "o")
+                || orig.file_name().and_then(|s| s.to_str()).map(|n| n.contains(".so.")).unwrap_or(false)
+            {
+                return LocatedModule::NativeCAbi {
+                    module: report.module,
+                    path: orig.clone(),
+                    resolution_source: report.resolution_source,
+                };
+            }
+            let mut files = report.visited_files;
+            if !files.contains(orig) {
+                files.insert(0, orig.clone());
+            }
+            return LocatedModule::SourceFiles {
+                ecosystem: report.ecosystem,
+                module: report.module,
+                origin: orig.clone(),
+                files,
+                resolution_source: report.resolution_source,
+            };
+        }
+        LocatedModule::Unresolved
+    }
+
     pub fn crawl_ecosystem_import(
         &mut self,
         base_dir: &Path,
@@ -1030,7 +1693,28 @@ impl DependencyDriller {
 
         let (origin, res_src) = match entry_opt {
             Some(pair) => pair,
-            None => return report,
+            None => {
+                if is_rust_stdlib_crate(module) {
+                    report.resolution_source = format!("interpreter-builtin (Rust stdlib: {})", module);
+                    report.native_frontier.push(format!("{} (Rust stdlib)", module));
+                    for sym in target_symbols {
+                        report.call_traces.push(CallDependencyTrace {
+                            symbol: sym.clone(),
+                            defined_at: Some(format!("{} (Rust stdlib)", module)),
+                            signature: None,
+                            hop_chain: vec![format!("{}::{} (Rust stdlib)", module, sym)],
+                            drilled_code_slice: vec![format!("builtin::{}::{}", module, sym)],
+                            inferred_mechanism: None,
+                            is_self_contained: false,
+                            extracted_body: None,
+                            short_circuit_c_symbol: None,
+                            short_circuit_prototype: None,
+                            short_circuit_rationale: None,
+                        });
+                    }
+                }
+                return report;
+            }
         };
 
         report.resolved_origin = Some(origin.clone());
@@ -1179,40 +1863,38 @@ impl DependencyDriller {
         let direct_file = base_dir.join(format!("{}.go", module));
         let pkg_dir = base_dir.join(module);
 
-        if entry_opt.is_some() {
-            // Already resolved in oenv
-        } else if direct_file.is_file() {
-            entry_opt = Some((direct_file, "workspace-local (.go)".to_string()));
-        } else if pkg_dir.is_dir() {
-            if let Ok(entries) = fs::read_dir(&pkg_dir) {
-                for e in entries.filter_map(|e| e.ok()) {
-                    if e.path().extension().and_then(|s| s.to_str()) == Some("go") {
-                        entry_opt = Some((e.path(), format!("workspace-local ({}/)", module)));
-                        break;
-                    }
+        if entry_opt.is_none() {
+            if direct_file.is_file() {
+                entry_opt = Some((direct_file, "workspace-local (.go)".to_string()));
+            } else if pkg_dir.is_dir() {
+                if let Some(go_file) = pick_go_entry(&pkg_dir) {
+                    entry_opt = Some((go_file, format!("workspace-local ({}/)", module)));
                 }
             }
-        } else {
-            // Check ./vendor/<module>
+        }
+        if entry_opt.is_none() {
             let vendor_pkg = base_dir.join("vendor").join(module);
             if vendor_pkg.is_dir() {
-                if let Ok(entries) = fs::read_dir(&vendor_pkg) {
-                    for e in entries.filter_map(|e| e.ok()) {
-                        if e.path().extension().and_then(|s| s.to_str()) == Some("go") {
-                            entry_opt = Some((e.path(), format!("go-vendor ({})", module)));
-                            break;
-                        }
-                    }
+                if let Some(go_file) = pick_go_entry(&vendor_pkg) {
+                    entry_opt = Some((go_file, format!("go-vendor ({})", module)));
                 }
-            } else if let Ok(gopath) = std::env::var("GOPATH") {
+            }
+        }
+        if entry_opt.is_none() {
+            if let Ok(gopath) = std::env::var("GOPATH") {
                 let mod_cache = PathBuf::from(gopath).join("pkg").join("mod");
                 if mod_cache.is_dir() {
                     let cand = mod_cache.join(module);
                     if cand.is_dir() {
-                        entry_opt = Some((cand, format!("gopath-cache ({})", module)));
+                        if let Some(go_file) = pick_go_entry(&cand) {
+                            entry_opt = Some((go_file, format!("gopath-cache ({})", module)));
+                        }
                     }
                 }
-            } else if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            }
+        }
+        if entry_opt.is_none() {
+            if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
                 let omni_go = PathBuf::from(home).join(".omnicache").join("git").join("go");
                 if omni_go.is_dir() {
                     for entry in WalkDir::new(&omni_go).max_depth(6).into_iter().filter_map(|e| e.ok()) {
@@ -1229,7 +1911,28 @@ impl DependencyDriller {
 
         let (origin, res_src) = match entry_opt {
             Some(pair) => pair,
-            None => return report,
+            None => {
+                if is_go_stdlib_pkg(module) {
+                    report.resolution_source = format!("interpreter-builtin (Go stdlib: {})", module);
+                    report.native_frontier.push(format!("{} (Go stdlib)", module));
+                    for sym in target_symbols {
+                        report.call_traces.push(CallDependencyTrace {
+                            symbol: sym.clone(),
+                            defined_at: Some(format!("{} (Go stdlib)", module)),
+                            signature: None,
+                            hop_chain: vec![format!("{}.{} (Go stdlib)", module, sym)],
+                            drilled_code_slice: vec![format!("builtin::{}::{}", module, sym)],
+                            inferred_mechanism: None,
+                            is_self_contained: false,
+                            extracted_body: None,
+                            short_circuit_c_symbol: None,
+                            short_circuit_prototype: None,
+                            short_circuit_rationale: None,
+                        });
+                    }
+                }
+                return report;
+            }
         };
 
         report.resolved_origin = Some(origin.clone());
@@ -1239,21 +1942,22 @@ impl DependencyDriller {
             if let Ok(entries) = fs::read_dir(pkg_dir) {
                 for e in entries.filter_map(|e| e.ok()) {
                     let p = e.path();
-                    let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                    if p.extension().and_then(|s| s.to_str()) == Some("go")
-                        && !fname.ends_with("_test.go")
-                        && !report.visited_files.contains(&p)
-                    {
+                    if is_go_file_for_host(&p) && !report.visited_files.contains(&p) {
                         report.visited_files.push(p);
                     }
                 }
             }
         }
+        if report.visited_files.is_empty() && is_go_file_for_host(&origin) {
+            report.visited_files.push(origin.clone());
+        }
         let is_workspace_local = res_src.starts_with("workspace-local");
         let _ = is_workspace_local;
 
         let go_fn_re = Regex::new(r#"^\s*func\s+(?:\([^)]*\)\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*\(([^)]*)\)"#).unwrap();
-        if let Ok(content) = fs::read_to_string(&origin) {
+        let go_files_to_scan = report.visited_files.clone();
+        for go_file in &go_files_to_scan {
+        if let Ok(content) = fs::read_to_string(go_file) {
             let lines: Vec<&str> = content.lines().collect();
             let mut idx = 0;
             while idx < lines.len() {
@@ -1288,7 +1992,7 @@ impl DependencyDriller {
                             }
                         }
 
-                        let qualified_loc = format!("{}:{}", origin.file_name().and_then(|s| s.to_str()).unwrap_or("pkg.go"), line_no);
+                        let qualified_loc = format!("{}:{}", go_file.file_name().and_then(|s| s.to_str()).unwrap_or("pkg.go"), line_no);
                         report.call_traces.push(CallDependencyTrace {
                             symbol: fn_name.clone(),
                             defined_at: Some(qualified_loc.clone()),
@@ -1308,6 +2012,7 @@ impl DependencyDriller {
                 }
                 idx += 1;
             }
+        }
         }
 
         report
@@ -1332,12 +2037,32 @@ impl DependencyDriller {
         let mut entry_opt: Option<(PathBuf, String)> = None;
         let mut matched_pkg_dir: Option<PathBuf> = None;
 
-        let stem_no_digits = module.trim_end_matches(|c: char| c.is_ascii_digit());
-        let mod_lower = module.to_lowercase();
+        // 0. Direct local header / source / shared object relative to `base_dir`
+        // (supports `#include "mymath.h"`, Zig `@cInclude("mymath.h")`, `ctypes.CDLL("./libfoo.so")`)
+        let direct_local = base_dir.join(module);
+        if direct_local.is_file() {
+            entry_opt = Some((direct_local.clone(), format!("local-c-file ({})", base_dir.display())));
+            matched_pkg_dir = Some(direct_local.parent().unwrap_or(base_dir).to_path_buf());
+        } else {
+            let mod_path = Path::new(module);
+            if mod_path.is_absolute() && mod_path.is_file() {
+                entry_opt = Some((mod_path.to_path_buf(), "absolute-c-file".to_string()));
+                matched_pkg_dir = Some(mod_path.parent().unwrap_or(base_dir).to_path_buf());
+            }
+        }
+
+        let mod_no_ext = module
+            .strip_suffix(".hpp")
+            .or_else(|| module.strip_suffix(".h"))
+            .or_else(|| module.strip_suffix(".c"))
+            .or_else(|| module.strip_suffix(".so"))
+            .unwrap_or(module);
+        let stem_no_digits = mod_no_ext.trim_end_matches(|c: char| c.is_ascii_digit());
+        let mod_lower = mod_no_ext.to_lowercase();
         let mod_no_lib = mod_lower.strip_prefix("lib").unwrap_or(&mod_lower);
         let mut header_stems = vec![
-            module.to_string(),
-            module.to_uppercase(),
+            mod_no_ext.to_string(),
+            mod_no_ext.to_uppercase(),
             mod_lower.clone(),
             mod_no_lib.to_string(),
         ];
@@ -3983,7 +4708,29 @@ impl DependencyDriller {
 
         let (origin, res_src) = match entry_opt {
             Some(pair) => pair,
-            None => return report,
+            None => {
+                if is_node_builtin_pkg(module) {
+                    let clean = module.trim().strip_prefix("node:").unwrap_or(module.trim());
+                    report.resolution_source = format!("interpreter-builtin (Node/V8 stdlib: {})", clean);
+                    report.native_frontier.push(format!("{} (Node/V8 C-builtin)", clean));
+                    for sym in target_symbols {
+                        report.call_traces.push(CallDependencyTrace {
+                            symbol: sym.clone(),
+                            defined_at: Some(format!("{} (Node/V8 C-builtin)", clean)),
+                            signature: None,
+                            hop_chain: vec![format!("{}.{} (Node/V8 C-builtin)", clean, sym)],
+                            drilled_code_slice: vec![format!("builtin::{}::{}", clean, sym)],
+                            inferred_mechanism: None,
+                            is_self_contained: false,
+                            extracted_body: None,
+                            short_circuit_c_symbol: None,
+                            short_circuit_prototype: None,
+                            short_circuit_rationale: None,
+                        });
+                    }
+                }
+                return report;
+            }
         };
 
         report.resolved_origin = Some(origin.clone());

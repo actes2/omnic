@@ -3,6 +3,7 @@
 #include "omni_slice.h"
 #include "omni_map.h"
 #include "omni_chan.h"
+#include "omni_fiber.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +18,9 @@
 
 #ifndef _WIN32
 #include <unistd.h>
+#include <netdb.h>
+#include <dlfcn.h>
+#include <signal.h>
 #else
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -186,6 +190,14 @@ void __omni_print_str(const char* s) {
         printf("nil\n");
         return;
     }
+    if (__omni_is_slice_ptr((const void*)s)) {
+        __omni_slice_print((OmniSlice*)s);
+        return;
+    }
+    if (__omni_is_map_ptr((const void*)s)) {
+        __omni_map_print((OmniMap*)s);
+        return;
+    }
     const char* placeholder = strstr(s, "{}");
     if (placeholder && placeholder[2] == '\0') {
         fwrite(s, 1, (size_t)(placeholder - s), stdout);
@@ -208,11 +220,31 @@ void __omni_print_str_raw(const char* s) {
     fflush(stdout);
 }
 
+int64_t __omni_ptr_kind(const void* ptr);
+
 void __omni_print_int(int64_t v) {
     if (v == -581005069656919553LL || v == -581005069656919554LL) {
         puts("null");
         return;
     }
+#if UINTPTR_MAX > 0xFFFFFFFFu
+    if ((uintptr_t)v >= (uintptr_t)0x500000000000ULL && (uintptr_t)v < (uintptr_t)0x800000000000ULL) {
+        const void* p = (const void*)(uintptr_t)v;
+        int64_t pk = __omni_ptr_kind(p);
+        if (pk == 6) {
+            puts((const char*)p);
+            return;
+        }
+        if (pk == 1) {
+            __omni_slice_print((OmniSlice*)p);
+            return;
+        }
+        if (pk == 2) {
+            __omni_map_print((OmniMap*)p);
+            return;
+        }
+    }
+#endif
     printf("%lld\n", (long long)v);
 }
 
@@ -236,9 +268,18 @@ char* __omni_input(const char* prompt) {
     return strdup(buf);
 }
 
+static inline int omni_is_valid_cstr_ptr(const char* p) {
+    uintptr_t u = (uintptr_t)p;
+#if UINTPTR_MAX > 0xFFFFFFFFULL
+    return u >= 4096ULL && u < 0x0000800000000000ULL;
+#else
+    return u >= 4096U;
+#endif
+}
+
 char* __omni_str_concat(const char* a, const char* b) {
-    size_t la = (a && (uintptr_t)a >= 4096) ? strlen(a) : 0;
-    size_t lb = (b && (uintptr_t)b >= 4096) ? strlen(b) : 0;
+    size_t la = omni_is_valid_cstr_ptr(a) ? strlen(a) : 0;
+    size_t lb = omni_is_valid_cstr_ptr(b) ? strlen(b) : 0;
     char* res = (char*)malloc(la + lb + 1);
     if (!res) return "";
     if (la > 0) memcpy(res, a, la);
@@ -344,6 +385,9 @@ static inline bool omni_str_scan_utf8(const char* s, size_t* byte_len_out, int64
 
 int64_t __omni_str_len(const char* s) {
     if (!s || (uintptr_t)s < 4096) return 0;
+#if UINTPTR_MAX > 0xFFFFFFFFu
+    if (((uintptr_t)s >> 48) != 0u) return 0;
+#endif
     if (__omni_is_slice_ptr(s)) {
         return (int64_t)__omni_slice_len((OmniSlice*)s);
     }
@@ -611,12 +655,26 @@ char* __omni_str_lower(const char* s) {
     return out;
 }
 
-char* __omni_str_trim(const char* s) {
+static int omni_in_strip_set(char ch, const char* chars) {
+    if (!chars || (uintptr_t)chars < 4096) {
+        return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\v' || ch == '\f';
+    }
+    for (const char* p = chars; *p != '\0'; p++) {
+        if (*p == ch) return 1;
+    }
+    return 0;
+}
+
+char* __omni_str_strip(const char* s, const char* chars, int64_t mode) {
     if (!s || (uintptr_t)s < 4096) return (char*)g_omni_byte_strs[0];
     const char* start = s;
-    while (*start == ' ' || *start == '\t' || *start == '\n' || *start == '\r') start++;
     const char* end = s + strlen(s);
-    while (end > start && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\n' || end[-1] == '\r')) end--;
+    if (mode == 0 || mode == 1) {
+        while (start < end && omni_in_strip_set(*start, chars)) start++;
+    }
+    if (mode == 0 || mode == 2) {
+        while (end > start && omni_in_strip_set(end[-1], chars)) end--;
+    }
     size_t n = (size_t)(end - start);
     char* out = (char*)malloc(n + 1);
     if (!out) return (char*)g_omni_byte_strs[0];
@@ -624,6 +682,173 @@ char* __omni_str_trim(const char* s) {
     out[n] = '\0';
     __omni_c_return_ptr(out);
     return out;
+}
+
+char* __omni_str_trim(const char* s) {
+    return __omni_str_strip(s, NULL, 0);
+}
+
+char* __omni_str_remove_affix(const char* s, const char* affix, int64_t is_suffix) {
+    if (!s || (uintptr_t)s < 4096) return (char*)g_omni_byte_strs[0];
+    size_t slen = strlen(s);
+    if (!affix || (uintptr_t)affix < 4096 || affix[0] == '\0') {
+        char* cp = strdup(s);
+        __omni_c_return_ptr(cp);
+        return cp;
+    }
+    size_t alen = strlen(affix);
+    if (alen <= slen) {
+        if (is_suffix) {
+            if (memcmp(s + slen - alen, affix, alen) == 0) {
+                size_t nlen = slen - alen;
+                char* out = (char*)malloc(nlen + 1);
+                if (!out) return (char*)g_omni_byte_strs[0];
+                if (nlen > 0) memcpy(out, s, nlen);
+                out[nlen] = '\0';
+                __omni_c_return_ptr(out);
+                return out;
+            }
+        } else {
+            if (memcmp(s, affix, alen) == 0) {
+                char* out = strdup(s + alen);
+                __omni_c_return_ptr(out);
+                return out;
+            }
+        }
+    }
+    char* cp = strdup(s);
+    __omni_c_return_ptr(cp);
+    return cp;
+}
+
+int64_t __omni_str_rfind(const char* haystack, const char* needle) {
+    if (!haystack || (uintptr_t)haystack < 4096 || !needle || (uintptr_t)needle < 4096) return -1;
+    size_t hlen = strlen(haystack);
+    size_t nlen = strlen(needle);
+    if (nlen == 0) return (int64_t)hlen;
+    if (nlen > hlen) return -1;
+    for (size_t i = hlen - nlen + 1; i > 0; i--) {
+        if (memcmp(haystack + (i - 1), needle, nlen) == 0) {
+            return (int64_t)(i - 1);
+        }
+    }
+    return -1;
+}
+
+int64_t __omni_str_count(const char* haystack, const char* needle) {
+    if (!haystack || (uintptr_t)haystack < 4096 || !needle || (uintptr_t)needle < 4096) return 0;
+    size_t nlen = strlen(needle);
+    if (nlen == 0) return (int64_t)strlen(haystack) + 1;
+    int64_t cnt = 0;
+    const char* cur = haystack;
+    const char* hit;
+    while ((hit = strstr(cur, needle)) != NULL) {
+        cnt++;
+        cur = hit + nlen;
+    }
+    return cnt;
+}
+
+char* __omni_str_case_op(const char* s, int64_t op) {
+    if (!s || (uintptr_t)s < 4096) return (char*)g_omni_byte_strs[0];
+    size_t len = strlen(s);
+    char* out = (char*)malloc(len + 1);
+    if (!out) return (char*)g_omni_byte_strs[0];
+    int word_start = 1;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (op == 0) {
+            // capitalize
+            if (i == 0 && c >= 'a' && c <= 'z') c = (unsigned char)(c - 32);
+            else if (i > 0 && c >= 'A' && c <= 'Z') c = (unsigned char)(c + 32);
+        } else if (op == 1) {
+            // title
+            int is_alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+            if (is_alpha) {
+                if (word_start && c >= 'a' && c <= 'z') c = (unsigned char)(c - 32);
+                else if (!word_start && c >= 'A' && c <= 'Z') c = (unsigned char)(c + 32);
+                word_start = 0;
+            } else {
+                word_start = 1;
+            }
+        } else if (op == 2) {
+            // swapcase
+            if (c >= 'a' && c <= 'z') c = (unsigned char)(c - 32);
+            else if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + 32);
+        }
+        out[i] = (char)c;
+    }
+    out[len] = '\0';
+    __omni_c_return_ptr(out);
+    return out;
+}
+
+int64_t __omni_str_is_class(const char* s, int64_t cls) {
+    if (!s || (uintptr_t)s < 4096 || s[0] == '\0') return 0;
+    int has_cased = 0;
+    for (const unsigned char* p = (const unsigned char*)s; *p; p++) {
+        unsigned char c = *p;
+        int is_d = (c >= '0' && c <= '9');
+        int is_l = (c >= 'a' && c <= 'z');
+        int is_u = (c >= 'A' && c <= 'Z');
+        int is_a = is_l || is_u;
+        int is_sp = (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v');
+        if (cls == 0 && !is_d) return 0;
+        if (cls == 1 && !is_a) return 0;
+        if (cls == 2 && !(is_a || is_d)) return 0;
+        if (cls == 3 && !is_sp) return 0;
+        if (cls == 4) { if (is_u) return 0; if (is_l) has_cased = 1; }
+        if (cls == 5) { if (is_l) return 0; if (is_u) has_cased = 1; }
+    }
+    if (cls == 4 || cls == 5) return has_cased ? 1 : 0;
+    return 1;
+}
+
+const char* __omni_type_name(int64_t tag) {
+    switch (tag) {
+        case 0: return "int";
+        case 1: return "float";
+        case 2: return "str";
+        case 3: return "bytes";
+        case 4: return "bool";
+        case 5: return "list";
+        case 6: return "dict";
+        case 7: return "NoneType";
+        case 8: return "channel";
+        case 9: return "function";
+        default: return "object";
+    }
+}
+
+int64_t __omni_ptr_kind(const void* ptr) {
+    if (!ptr || (uintptr_t)ptr < 4096) return 0;
+#if UINTPTR_MAX > 0xFFFFFFFFu
+#ifdef __linux__
+    if ((uintptr_t)ptr < (uintptr_t)0x100000000000ULL || (uintptr_t)ptr >= (uintptr_t)0x0000800000000000ULL) return 0;
+#else
+    if ((uintptr_t)ptr < (uintptr_t)0x100000000ULL || (uintptr_t)ptr >= (uintptr_t)0x0000800000000000ULL) return 0;
+#endif
+#endif
+    if (__omni_is_slice_ptr(ptr)) return 1;
+    if (__omni_is_map_ptr(ptr)) return 2;
+    if (__omni_is_chan_ptr(ptr)) return 3;
+    if (__omni_closure_is(ptr)) return 4;
+    if (__omni_obj_get_type(ptr) > 0) return 5;
+    return 6;
+}
+
+int64_t __omni_is_truthy(int64_t val) {
+    if (val == 0 || val == -581005069656919553LL || val == -581005069656919554LL) return 0;
+    const void* p = (const void*)(uintptr_t)val;
+    int64_t k = __omni_ptr_kind(p);
+    if (k == 1) return __omni_slice_len((OmniSlice*)p) != 0 ? 1 : 0;
+    if (k == 2) return __omni_map_len((OmniMap*)p) != 0 ? 1 : 0;
+#if UINTPTR_MAX > 0xFFFFFFFFu
+    if (k == 6 && (uintptr_t)p >= (uintptr_t)0x10000000000ULL) {
+        return ((const char*)p)[0] != '\0' ? 1 : 0;
+    }
+#endif
+    return 1;
 }
 
 char* __omni_str_replace(const char* s, const char* old_sub, const char* new_sub) {
@@ -677,11 +902,13 @@ char* __omni_str_replace(const char* s, const char* old_sub, const char* new_sub
 void* __omni_str_to_chars(const char* s) {
     if (!s || (uintptr_t)s < 4096) {
         OmniSlice* empty = __omni_slice_create(4);
+        if (empty) empty->flags |= OMNI_SLICE_FLAG_STR_ELEMS;
         __omni_c_return_ptr(empty);
         return empty;
     }
     int64_t n = __omni_str_len(s);
     OmniSlice* out = __omni_slice_create(n > 4 ? (size_t)n : 4);
+    if (out) out->flags |= OMNI_SLICE_FLAG_STR_ELEMS;
     for (int64_t i = 0; i < n; i++) {
         __omni_slice_append(out, (int64_t)(uintptr_t)__omni_str_char_at(s, i));
     }
@@ -692,11 +919,13 @@ void* __omni_str_to_chars(const char* s) {
 void* __omni_str_split(const char* s, const char* sep) {
     if (!s || (uintptr_t)s < 4096) {
         OmniSlice* empty = __omni_slice_create(4);
+        if (empty) empty->flags |= OMNI_SLICE_FLAG_STR_ELEMS;
         __omni_c_return_ptr(empty);
         return empty;
     }
     if (!sep || (uintptr_t)sep < 4096 || sep[0] == '\0') {
         OmniSlice* out = __omni_slice_create(4);
+        if (out) out->flags |= OMNI_SLICE_FLAG_STR_ELEMS;
         const char* p = s;
         while (*p) {
             while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
@@ -716,6 +945,7 @@ void* __omni_str_split(const char* s, const char* sep) {
     }
     size_t sep_len = strlen(sep);
     OmniSlice* out = __omni_slice_create(4);
+    if (out) out->flags |= OMNI_SLICE_FLAG_STR_ELEMS;
     const char* cur = s;
     const char* hit;
     while ((hit = strstr(cur, sep)) != NULL) {
@@ -735,6 +965,21 @@ void* __omni_str_split(const char* s, const char* sep) {
 }
 
 char* __omni_int_to_str(int64_t v) {
+    if (v == -581005069656919553LL || v == -581005069656919554LL) {
+        return strdup("None");
+    }
+#if UINTPTR_MAX > 0xFFFFFFFFu
+    if ((uintptr_t)v >= (uintptr_t)0x500000000000ULL && (uintptr_t)v < (uintptr_t)0x800000000000ULL) {
+        const void* p = (const void*)(uintptr_t)v;
+        int64_t pk = __omni_ptr_kind(p);
+        if (pk == 6) {
+            return strdup((const char*)p);
+        }
+        if (pk == 2) {
+            return __omni_map_to_json((OmniMap*)p);
+        }
+    }
+#endif
     char* buf = (char*)malloc(32);
     if (!buf) return "";
     snprintf(buf, 32, "%lld", (long long)v);
@@ -781,23 +1026,35 @@ int64_t __omni_c_str_to_i64(const char* s) {
     return (int64_t)strtoll(s, NULL, 0);
 }
 
-void __omni_sleep_s(int64_t seconds) {
-    if (seconds > 0) {
-#ifdef _WIN32
-        Sleep((DWORD)(seconds * 1000));
-#else
-        sleep((unsigned int)seconds);
-#endif
-    }
-}
+int64_t __omni_time_now_ms(void);
 
 void __omni_sleep_ms(int64_t milliseconds) {
-    if (milliseconds > 0) {
+    if (milliseconds <= 0) return;
+    if (__omni_fiber_is_in_fiber() || __omni_fiber_has_runnable()) {
+        int64_t end_ms = __omni_time_now_ms() + milliseconds;
+        for (;;) {
+            __omni_fiber_yield();
+            int64_t rem = end_ms - __omni_time_now_ms();
+            if (rem <= 0) break;
+            int64_t slice = rem > 5 ? 5 : rem;
 #ifdef _WIN32
-        Sleep((DWORD)milliseconds);
+            Sleep((DWORD)slice);
 #else
-        usleep((useconds_t)(milliseconds * 1000));
+            usleep((useconds_t)(slice * 1000));
 #endif
+        }
+        return;
+    }
+#ifdef _WIN32
+    Sleep((DWORD)milliseconds);
+#else
+    usleep((useconds_t)(milliseconds * 1000));
+#endif
+}
+
+void __omni_sleep_s(int64_t seconds) {
+    if (seconds > 0) {
+        __omni_sleep_ms(seconds * 1000);
     }
 }
 
@@ -1871,10 +2128,28 @@ int32_t __omni_os_socket_connect(int32_t fd, void* addr_or_ip, int32_t default_p
     addr.sin_port = htons((uint16_t)port);
     if (ip && ip[0] != '\0' && inet_addr(ip) != INADDR_NONE) {
         addr.sin_addr.s_addr = inet_addr(ip);
+        return connect(fd, (struct sockaddr*)&addr, sizeof(addr));
+    } else if (ip && ip[0] != '\0') {
+        struct addrinfo hints, *res = NULL, *rp = NULL;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        char port_str[16];
+        snprintf(port_str, sizeof(port_str), "%d", port);
+        if (getaddrinfo(ip, port_str, &hints, &res) == 0 && res) {
+            int rc = -1;
+            for (rp = res; rp != NULL; rp = rp->ai_next) {
+                rc = connect(fd, rp->ai_addr, rp->ai_addrlen);
+                if (rc == 0) break;
+            }
+            freeaddrinfo(res);
+            return rc;
+        }
+        return -1;
     } else {
         addr.sin_addr.s_addr = inet_addr("127.0.0.1");
+        return connect(fd, (struct sockaddr*)&addr, sizeof(addr));
     }
-    return connect(fd, (struct sockaddr*)&addr, sizeof(addr));
 #endif
 }
 
@@ -2150,6 +2425,434 @@ void __omni_print_f64_bits(int64_t bits) {
     double v = 0.0;
     memcpy(&v, &bits, sizeof(double));
     __omni_print_float(v);
+}
+
+char* __omni_str_percent_fmt(const char* fmt, int64_t arg) {
+    if (!fmt || (uintptr_t)fmt < 4096) {
+        char* empty = (char*)malloc(1);
+        if (empty) empty[0] = '\0';
+        return empty;
+    }
+    int64_t kind = __omni_ptr_kind((void*)(uintptr_t)arg);
+    size_t cap = strlen(fmt) * 2 + 64;
+    char* out = (char*)malloc(cap);
+    if (!out) return (char*)fmt;
+    size_t out_len = 0;
+    int64_t slice_idx = 0;
+    for (size_t i = 0; fmt[i] != '\0'; ) {
+        if (fmt[i] != '%') {
+            if (out_len + 2 >= cap) { cap *= 2; out = (char*)realloc(out, cap); }
+            out[out_len++] = fmt[i++];
+            continue;
+        }
+        if (fmt[i + 1] == '%') {
+            if (out_len + 2 >= cap) { cap *= 2; out = (char*)realloc(out, cap); }
+            out[out_len++] = '%';
+            i += 2;
+            continue;
+        }
+        const char* rep = NULL;
+        if (fmt[i + 1] == '(') {
+            const char* close = strchr(fmt + i + 2, ')');
+            if (close && close[1] != '\0') {
+                size_t klen = (size_t)(close - (fmt + i + 2));
+                char key_buf[128];
+                if (klen >= sizeof(key_buf)) klen = sizeof(key_buf) - 1;
+                memcpy(key_buf, fmt + i + 2, klen);
+                key_buf[klen] = '\0';
+                int64_t val = (kind == 2) ? __omni_map_get((void*)(uintptr_t)arg, key_buf) : 0;
+                rep = __omni_int_to_str(val);
+                i = (size_t)(close - fmt) + 2;
+            }
+        } else if (fmt[i + 1] == 's' || fmt[i + 1] == 'd' || fmt[i + 1] == 'i' || fmt[i + 1] == 'r') {
+            int64_t val = arg;
+            if (kind == 1) {
+                val = __omni_slice_get((void*)(uintptr_t)arg, slice_idx++);
+            }
+            rep = __omni_int_to_str(val);
+            i += 2;
+        }
+        if (rep) {
+            size_t rlen = strlen(rep);
+            while (out_len + rlen + 2 >= cap) { cap *= 2; out = (char*)realloc(out, cap); }
+            memcpy(out + out_len, rep, rlen);
+            out_len += rlen;
+        } else {
+            if (out_len + 2 >= cap) { cap *= 2; out = (char*)realloc(out, cap); }
+            out[out_len++] = fmt[i++];
+        }
+    }
+    out[out_len] = '\0';
+    return out;
+}
+
+static void* omni_str_partition_impl(const char* s, const char* sep, int from_right) {
+    void* res = __omni_slice_create(3);
+    if (!s || (uintptr_t)s < 4096) s = "";
+    if (!sep || (uintptr_t)sep < 4096 || sep[0] == '\0') {
+        __omni_slice_append(res, (int64_t)(uintptr_t)strdup(s));
+        __omni_slice_append(res, (int64_t)(uintptr_t)strdup(""));
+        __omni_slice_append(res, (int64_t)(uintptr_t)strdup(""));
+        return res;
+    }
+    size_t slen = strlen(s);
+    size_t seplen = strlen(sep);
+    const char* pos = NULL;
+    if (!from_right) {
+        pos = strstr(s, sep);
+    } else if (seplen <= slen) {
+        for (size_t i = slen - seplen + 1; i > 0; i--) {
+            if (memcmp(s + (i - 1), sep, seplen) == 0) {
+                pos = s + (i - 1);
+                break;
+            }
+        }
+    }
+    if (!pos) {
+        if (!from_right) {
+            __omni_slice_append(res, (int64_t)(uintptr_t)strdup(s));
+            __omni_slice_append(res, (int64_t)(uintptr_t)strdup(""));
+            __omni_slice_append(res, (int64_t)(uintptr_t)strdup(""));
+        } else {
+            __omni_slice_append(res, (int64_t)(uintptr_t)strdup(""));
+            __omni_slice_append(res, (int64_t)(uintptr_t)strdup(""));
+            __omni_slice_append(res, (int64_t)(uintptr_t)strdup(s));
+        }
+        return res;
+    }
+    size_t blen = (size_t)(pos - s);
+    char* before = (char*)malloc(blen + 1);
+    memcpy(before, s, blen);
+    before[blen] = '\0';
+    char* mid = strdup(sep);
+    char* after = strdup(pos + seplen);
+    __omni_slice_append(res, (int64_t)(uintptr_t)before);
+    __omni_slice_append(res, (int64_t)(uintptr_t)mid);
+    __omni_slice_append(res, (int64_t)(uintptr_t)after);
+    return res;
+}
+
+void* __omni_str_partition(const char* s, const char* sep) {
+    return omni_str_partition_impl(s, sep, 0);
+}
+
+void* __omni_str_rpartition(const char* s, const char* sep) {
+    return omni_str_partition_impl(s, sep, 1);
+}
+
+void* __omni_slice_concat(void* a, void* b) {
+    int64_t la = (__omni_ptr_kind(a) == 1) ? __omni_slice_len(a) : 0;
+    int64_t lb = (__omni_ptr_kind(b) == 1) ? __omni_slice_len(b) : 0;
+    void* out = __omni_slice_create(la + lb + 4);
+    for (int64_t i = 0; i < la; i++) {
+        __omni_slice_append_typed(out, __omni_slice_get(a, i), __omni_slice_get_kind(a, i));
+    }
+    for (int64_t i = 0; i < lb; i++) {
+        __omni_slice_append_typed(out, __omni_slice_get(b, i), __omni_slice_get_kind(b, i));
+    }
+    return out;
+}
+
+char* __omni_str_join(const char* sep, void* slice) {
+    if (!sep || (uintptr_t)sep < 4096) sep = "";
+    if (__omni_ptr_kind(slice) == 4) {
+        typedef int64_t (*omni_gen_env_fn_t)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+        typedef int64_t (*omni_gen_bare_fn_t)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+        void* fn = __omni_closure_fn(slice);
+        void* env = __omni_closure_env(slice);
+        int64_t u = -581005069656919554LL;
+        if (fn) {
+            if (env) {
+                slice = (void*)(uintptr_t)((omni_gen_env_fn_t)fn)((int64_t)(uintptr_t)env, u, u, u, u, u, u);
+            } else {
+                slice = (void*)(uintptr_t)((omni_gen_bare_fn_t)fn)(u, u, u, u, u, u);
+            }
+        }
+    }
+    int64_t n = (__omni_ptr_kind(slice) == 1) ? __omni_slice_len(slice) : 0;
+    if (n <= 0) {
+        char* e = (char*)malloc(1);
+        if (e) e[0] = '\0';
+        return e;
+    }
+    size_t seplen = strlen(sep);
+    size_t cap = 64;
+    char* out = (char*)malloc(cap);
+    size_t out_len = 0;
+    for (int64_t i = 0; i < n; i++) {
+        if (i > 0 && seplen > 0) {
+            while (out_len + seplen + 2 >= cap) { cap *= 2; out = (char*)realloc(out, cap); }
+            memcpy(out + out_len, sep, seplen);
+            out_len += seplen;
+        }
+        int64_t raw = __omni_slice_get(slice, i);
+        const char* piece = __omni_int_to_str(raw);
+        if (!piece) piece = "";
+        size_t plen = strlen(piece);
+        while (out_len + plen + 2 >= cap) { cap *= 2; out = (char*)realloc(out, cap); }
+        memcpy(out + out_len, piece, plen);
+        out_len += plen;
+    }
+    out[out_len] = '\0';
+    return out;
+}
+
+void __omni_slice_insert(void* ptr, int64_t idx, int64_t val) {
+    if (__omni_ptr_kind(ptr) != 1) return;
+    int64_t n = __omni_slice_len(ptr);
+    if (idx < 0) { idx += n; if (idx < 0) idx = 0; }
+    if (idx >= n) {
+        __omni_slice_append(ptr, val);
+        return;
+    }
+    __omni_slice_append(ptr, 0);
+    for (int64_t i = n; i > idx; i--) {
+        __omni_slice_set(ptr, i, __omni_slice_get(ptr, i - 1));
+    }
+    __omni_slice_set(ptr, idx, val);
+}
+
+int64_t __omni_str_isascii(const char* s) {
+    if (!s || (uintptr_t)s < 4096) return 1;
+    for (size_t i = 0; s[i] != '\0'; i++) {
+        if ((unsigned char)s[i] >= 128) return 0;
+    }
+    return 1;
+}
+
+/* ============================================================================
+ * Universal POSIX TCP + OpenSSL TLS primitives (dynamic dlopen, zero -lssl link dep)
+ * ============================================================================ */
+
+int64_t __omni_os_tcp_connect(int64_t host_ptr, int64_t port) {
+    const char* host = (const char*)(uintptr_t)host_ptr;
+    if (!host || (uintptr_t)host < 4096 || port <= 0) return -1;
+#ifdef _WIN32
+    return -1;
+#else
+    struct addrinfo hints, *res = NULL, *rp = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    char port_str[24];
+    snprintf(port_str, sizeof(port_str), "%lld", (long long)port);
+    if (getaddrinfo(host, port_str, &hints, &res) != 0 || !res) return -1;
+    int fd = -1;
+    for (rp = res; rp != NULL; rp = rp->ai_next) {
+        fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (fd < 0) continue;
+        if (connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) break;
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    return (int64_t)fd;
+#endif
+}
+
+#ifndef _WIN32
+typedef const void* (*omni_tls_method_fn)(void);
+typedef void* (*omni_ssl_ctx_new_fn)(const void*);
+typedef int (*omni_ssl_ctx_def_verify_fn)(void*);
+typedef void* (*omni_ssl_new_fn)(void*);
+typedef int (*omni_ssl_set_fd_fn)(void*, int);
+typedef long (*omni_ssl_ctrl_fn)(void*, int, long, void*);
+typedef int (*omni_ssl_connect_fn)(void*);
+typedef int (*omni_ssl_write_fn)(void*, const void*, int);
+typedef int (*omni_ssl_read_fn)(void*, void*, int);
+typedef int (*omni_ssl_shutdown_fn)(void*);
+typedef void (*omni_ssl_free_fn)(void*);
+
+static struct {
+    int initialized;
+    void* ctx;
+    omni_ssl_new_fn ssl_new;
+    omni_ssl_set_fd_fn ssl_set_fd;
+    omni_ssl_ctrl_fn ssl_ctrl;
+    omni_ssl_connect_fn ssl_connect;
+    omni_ssl_write_fn ssl_write;
+    omni_ssl_read_fn ssl_read;
+    omni_ssl_shutdown_fn ssl_shutdown;
+    omni_ssl_free_fn ssl_free;
+} g_omni_tls = {0};
+
+static int omni_tls_ensure_init(void) {
+    if (g_omni_tls.initialized) return g_omni_tls.ctx != NULL;
+    g_omni_tls.initialized = 1;
+    signal(SIGPIPE, SIG_IGN);
+    void* lib = dlopen("libssl.so.3", RTLD_LAZY);
+    if (!lib) lib = dlopen("libssl.so", RTLD_LAZY);
+    if (!lib) lib = dlopen("libssl.dylib", RTLD_LAZY);
+    if (!lib) return 0;
+    omni_tls_method_fn method_fn = (omni_tls_method_fn)dlsym(lib, "TLS_client_method");
+    omni_ssl_ctx_new_fn ctx_new = (omni_ssl_ctx_new_fn)dlsym(lib, "SSL_CTX_new");
+    omni_ssl_ctx_def_verify_fn def_ver = (omni_ssl_ctx_def_verify_fn)dlsym(lib, "SSL_CTX_set_default_verify_paths");
+    g_omni_tls.ssl_new = (omni_ssl_new_fn)dlsym(lib, "SSL_new");
+    g_omni_tls.ssl_set_fd = (omni_ssl_set_fd_fn)dlsym(lib, "SSL_set_fd");
+    g_omni_tls.ssl_ctrl = (omni_ssl_ctrl_fn)dlsym(lib, "SSL_ctrl");
+    g_omni_tls.ssl_connect = (omni_ssl_connect_fn)dlsym(lib, "SSL_connect");
+    g_omni_tls.ssl_write = (omni_ssl_write_fn)dlsym(lib, "SSL_write");
+    g_omni_tls.ssl_read = (omni_ssl_read_fn)dlsym(lib, "SSL_read");
+    g_omni_tls.ssl_shutdown = (omni_ssl_shutdown_fn)dlsym(lib, "SSL_shutdown");
+    g_omni_tls.ssl_free = (omni_ssl_free_fn)dlsym(lib, "SSL_free");
+    if (!method_fn || !ctx_new || !g_omni_tls.ssl_new || !g_omni_tls.ssl_set_fd
+        || !g_omni_tls.ssl_connect || !g_omni_tls.ssl_write || !g_omni_tls.ssl_read) {
+        return 0;
+    }
+    g_omni_tls.ctx = ctx_new(method_fn());
+    if (g_omni_tls.ctx && def_ver) def_ver(g_omni_tls.ctx);
+    return g_omni_tls.ctx != NULL;
+}
+#endif
+
+void* __omni_tls_wrap(int64_t fd, int64_t hostname_ptr) {
+#ifdef _WIN32
+    (void)fd; (void)hostname_ptr; return NULL;
+#else
+    if (fd < 0 || !omni_tls_ensure_init()) return NULL;
+    void* ssl = g_omni_tls.ssl_new(g_omni_tls.ctx);
+    if (!ssl) return NULL;
+    g_omni_tls.ssl_set_fd(ssl, (int)fd);
+    const char* host = (const char*)(uintptr_t)hostname_ptr;
+    if (host && (uintptr_t)host >= 4096 && host[0] != '\0' && g_omni_tls.ssl_ctrl) {
+        /* SSL_CTRL_SET_TLSEXT_HOSTNAME = 55, TLSEXT_NAMETYPE_host_name = 0 */
+        g_omni_tls.ssl_ctrl(ssl, 55, 0, (void*)host);
+    }
+    if (g_omni_tls.ssl_connect(ssl) != 1) {
+        if (g_omni_tls.ssl_free) g_omni_tls.ssl_free(ssl);
+        return NULL;
+    }
+    return ssl;
+#endif
+}
+
+int64_t __omni_tls_send(int64_t ssl_ptr, int64_t data_ptr) {
+#ifdef _WIN32
+    (void)ssl_ptr; (void)data_ptr; return -1;
+#else
+    void* ssl = (void*)(uintptr_t)ssl_ptr;
+    const char* data = (const char*)(uintptr_t)data_ptr;
+    if (!ssl || !data || (uintptr_t)data < 4096 || !g_omni_tls.ssl_write) return -1;
+    int len = (int)strlen(data);
+    int sent = 0;
+    while (sent < len) {
+        int n = g_omni_tls.ssl_write(ssl, data + sent, len - sent);
+        if (n <= 0) return sent > 0 ? sent : -1;
+        sent += n;
+    }
+    return (int64_t)sent;
+#endif
+}
+
+char* __omni_tls_recv(int64_t ssl_ptr, int64_t max_bytes) {
+#ifdef _WIN32
+    (void)ssl_ptr; (void)max_bytes; return strdup("");
+#else
+    void* ssl = (void*)(uintptr_t)ssl_ptr;
+    if (!ssl || max_bytes <= 0 || !g_omni_tls.ssl_read) return strdup("");
+    if (max_bytes > 1048576) max_bytes = 1048576;
+    char* buf = (char*)malloc((size_t)max_bytes + 1);
+    if (!buf) return strdup("");
+    int n = g_omni_tls.ssl_read(ssl, buf, (int)max_bytes);
+    if (n <= 0) {
+        buf[0] = '\0';
+        return buf;
+    }
+    buf[n] = '\0';
+    return buf;
+#endif
+}
+
+void __omni_tls_close(int64_t ssl_ptr, int64_t fd) {
+#ifndef _WIN32
+    void* ssl = (void*)(uintptr_t)ssl_ptr;
+    if (ssl) {
+        if (g_omni_tls.ssl_shutdown) g_omni_tls.ssl_shutdown(ssl);
+        if (g_omni_tls.ssl_free) g_omni_tls.ssl_free(ssl);
+    }
+    if (fd >= 0) close((int)fd);
+#else
+    (void)ssl_ptr; (void)fd;
+#endif
+}
+
+#ifndef _WIN32
+#include <sys/time.h>
+#endif
+
+int64_t __omni_time_now_ms(void) {
+#ifdef _WIN32
+    return (int64_t)time(NULL) * 1000LL;
+#else
+    struct timeval tv;
+    if (gettimeofday(&tv, NULL) == 0) {
+        return (int64_t)tv.tv_sec * 1000LL + (int64_t)(tv.tv_usec / 1000);
+    }
+    return 0;
+#endif
+}
+
+int64_t __omni_any_to_int(int64_t val, int64_t base) {
+    if (val == -581005069656919553LL || val == -581005069656919554LL) return 0;
+    void* p = (void*)(uintptr_t)val;
+    if (__omni_ptr_kind(p) == 6) {
+        const char* s = (const char*)p;
+        while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+        if (!*s) return 0;
+        char* end = NULL;
+        int b = (base >= 2 && base <= 36) ? (int)base : 10;
+        return (int64_t)strtoll(s, &end, b);
+    }
+    return val;
+}
+
+char* __omni_bytes_from_any(int64_t val) {
+    if (val == 0 || val == -581005069656919553LL || val == -581005069656919554LL) {
+        return strdup("");
+    }
+    void* ptr = (void*)(uintptr_t)val;
+    int64_t kind = __omni_ptr_kind(ptr);
+    if (kind == 6) {
+        // C string / bytes buffer
+        const char* s = (const char*)ptr;
+        return strdup(s);
+    }
+    if (kind == 1) {
+        // OmniSlice of either 1-char strings or byte integers
+        int64_t len = __omni_slice_len(ptr);
+        if (len < 0) len = 0;
+        char* out = (char*)malloc((size_t)len + 1);
+        if (!out) return strdup("");
+        for (int64_t i = 0; i < len; i++) {
+            int64_t elem = __omni_slice_get(ptr, i);
+            const char* ep = (const char*)(uintptr_t)elem;
+            if (omni_is_valid_cstr_ptr(ep)) {
+                out[i] = ep[0];
+            } else {
+                out[i] = (char)(elem & 0xFF);
+            }
+        }
+        out[len] = '\0';
+        return out;
+    }
+    if (val > 0 && val <= 16777216) {
+        char* z = (char*)__omni_obj_alloc(val + 1, 0);
+        return z ? z : strdup("");
+    }
+    return strdup("");
+}
+
+int64_t __omni_str_find_from(const char* haystack, const char* needle, int64_t start) {
+    if (!haystack || (uintptr_t)haystack < 4096 || !needle || (uintptr_t)needle < 4096) return -1;
+    int64_t hlen = (int64_t)strlen(haystack);
+    if (start < 0) {
+        start += hlen;
+        if (start < 0) start = 0;
+    }
+    if (start > hlen) return -1;
+    const char* found = strstr(haystack + start, needle);
+    if (!found) return -1;
+    return (int64_t)(found - haystack);
 }
 
 

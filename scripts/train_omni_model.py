@@ -336,7 +336,8 @@ def main():
         save_strategy="epoch",
         fp16=(compute_dtype == torch.float16 and torch.cuda.is_available()),
         bf16=(compute_dtype == torch.bfloat16 and torch.cuda.is_available()),
-        optim="adamw_torch",
+        optim="adamw_torch_fused" if torch.cuda.is_available() else "adamw_torch",
+        dataloader_num_workers=4,
         report_to="none",
         remove_unused_columns=False,
     )
@@ -455,9 +456,10 @@ def main():
                     loss = sft_loss + (args.orpo_beta * or_loss)
                     return (loss, out_w) if return_outputs else loss
 
-            orpo_batch = 1
-            orpo_accum = max(1, args.batch_size * args.grad_accum)
-            orpo_steps = max(1, (len(orpo_dataset) // orpo_accum) * args.orpo_epochs)
+            orpo_batch = min(2, max(1, args.batch_size))
+            eff_batch = max(1, args.batch_size * args.grad_accum)
+            orpo_accum = max(1, eff_batch // orpo_batch)
+            orpo_steps = max(1, (len(orpo_dataset) // eff_batch) * args.orpo_epochs)
             orpo_args = TrainingArguments(
                 output_dir=str(out_dir / "checkpoints_orpo"),
                 num_train_epochs=args.orpo_epochs,
@@ -470,7 +472,8 @@ def main():
                 save_strategy="no",
                 fp16=(compute_dtype == torch.float16 and torch.cuda.is_available()),
                 bf16=(compute_dtype == torch.bfloat16 and torch.cuda.is_available()),
-                optim="adamw_torch",
+                optim="adamw_torch_fused" if torch.cuda.is_available() else "adamw_torch",
+                dataloader_num_workers=4,
                 report_to="none",
                 remove_unused_columns=False,
             )

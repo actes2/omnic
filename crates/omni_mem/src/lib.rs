@@ -66,8 +66,8 @@ impl MemoryNormalizer {
             )
             .unwrap(),
 
-            // `free(x)` or `drop(x)` or `delete x`
-            free_re: Regex::new(r#"(?:free|drop)\s*\(\s*([a-zA-Z_0-9.]+)\s*\)|delete\s+([a-zA-Z_0-9.]+)"#).unwrap(),
+            // `free(x)` or `drop(x)` or statement-leading `delete x;`
+            free_re: Regex::new(r#"(?:free|drop)\s*\(\s*([a-zA-Z_0-9.]+)\s*\)|^delete\s+([a-zA-Z_0-9.]+)\s*;?$"#).unwrap(),
 
             // `x = new ClassName(...)`
             new_re: Regex::new(r#"(?:let\s+)?([a-zA-Z_0-9.]+)\s*=\s*new\s+([a-zA-Z_0-9]+)\("#).unwrap(),

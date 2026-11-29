@@ -5,7 +5,34 @@ use thiserror::Error;
 pub mod dataset_generator;
 pub mod gguf_native;
 pub use dataset_generator::{DatasetRecord, SyntheticDatasetGenerator};
-pub use gguf_native::{NativeGgufModel, NativeKvCache};
+pub use gguf_native::{DecodeScratch, NativeGgufModel, NativeKvCache};
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+static OMNI_INFERENCE_CANCELLED: AtomicBool = AtomicBool::new(false);
+static OMNI_INFERENCE_CANCEL_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Async-signal-safe cancellation trigger (safe to call from a SIGINT handler).
+pub fn request_inference_cancel() {
+    OMNI_INFERENCE_CANCELLED.store(true, Ordering::SeqCst);
+    OMNI_INFERENCE_CANCEL_COUNT.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Clears any pending inference cancellation flag before starting a new REPL turn.
+pub fn clear_inference_cancel() {
+    OMNI_INFERENCE_CANCELLED.store(false, Ordering::SeqCst);
+    OMNI_INFERENCE_CANCEL_COUNT.store(0, Ordering::SeqCst);
+}
+
+#[inline]
+pub fn is_inference_cancelled() -> bool {
+    OMNI_INFERENCE_CANCELLED.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn inference_cancel_count() -> usize {
+    OMNI_INFERENCE_CANCEL_COUNT.load(Ordering::SeqCst)
+}
 
 #[derive(Error, Debug)]
 pub enum EngineError {
@@ -188,9 +215,15 @@ impl SsaContextEnvelope {
                 if !av_t.is_empty() && !available_syms.contains(&av_t) {
                     available_syms.push(av_t);
                 }
+            } else if let Some(cs) = imp.strip_prefix("__OMNI_C_SYM__:") {
+                if let Some((_, c_proto)) = cs.split_once(':') {
+                    let proto_t = c_proto.trim();
+                    if !proto_t.is_empty() && !available_syms.contains(&proto_t) {
+                        available_syms.push(proto_t);
+                    }
+                }
             } else if !imp.starts_with("__OMNI_DEP_WALK__:")
                 && !imp.starts_with("__OMNI_CARVED_FN__:")
-                && !imp.starts_with("__OMNI_C_SYM__:")
             {
                 let imp_s = imp.as_str();
                 if !clean_imports.contains(&imp_s) {
@@ -312,8 +345,9 @@ impl SsaContextEnvelope {
         }
         if !drilled_contexts.is_empty() {
             out.push_str("  <drilled_context>\n");
-            for dc in drilled_contexts.into_iter().take(12) {
-                out.push_str(&format!("    <spine>{}</spine>\n", dc));
+            for dc in drilled_contexts.into_iter().take(8) {
+                let compact: String = dc.chars().take(512).collect();
+                out.push_str(&format!("    <spine>{}</spine>\n", compact));
             }
             out.push_str("  </drilled_context>\n");
         }
@@ -554,6 +588,22 @@ const CANONICAL_OMNI_SYMBOLS: &[&str] = &[
     "__omni_str_upper",
     "__omni_str_lower",
     "__omni_str_trim",
+    "__omni_str_strip",
+    "__omni_str_remove_affix",
+    "__omni_str_rfind",
+    "__omni_str_count",
+    "__omni_str_case_op",
+    "__omni_str_is_class",
+    "__omni_type_name",
+    "__omni_ptr_kind",
+    "__omni_is_truthy",
+    "__omni_regex_compile",
+    "__omni_regex_search",
+    "__omni_regex_match",
+    "__omni_regex_group",
+    "__omni_regex_groups",
+    "__omni_regex_sub",
+    "__omni_slice_elem_type",
     "__omni_str_replace",
     "__omni_str_split",
     "__omni_str_to_chars",
@@ -608,12 +658,16 @@ const CANONICAL_OMNI_SYMBOLS: &[&str] = &[
     "__omni_ipow64",
     "__omni_slice_create",
     "__omni_slice_append",
+    "__omni_slice_append_typed",
+    "__omni_slice_get_kind",
+    "__omni_slice_print_at",
     "__omni_slice_get",
     "__omni_slice_set",
     "__omni_slice_len",
     "__omni_slice_pop",
     "__omni_slice_subslice",
     "__omni_slice_contains",
+    "__omni_slice_set_flags",
     "__omni_slice_print",
     "__omni_slice_destroy",
     "__omni_map_create",
@@ -1135,8 +1189,15 @@ impl<'a> VerifiedSynthesisEngine<'a> {
         Self {
             backend,
             verifier,
-            max_retries: 3,
+            // 2-try default (1 greedy shot + 1 Clang-diagnostic repair); deterministic short-circuits
+            // still run BEFORE attempt 0 (0 LLM turns).
+            max_retries: 2,
         }
+    }
+
+    pub fn with_max_retries(mut self, max_retries: usize) -> Self {
+        self.max_retries = max_retries.max(1);
+        self
     }
 
     /// Auto-generates dummy params and allocas for live registers to enable isolated Clang verification
@@ -1156,6 +1217,9 @@ impl<'a> VerifiedSynthesisEngine<'a> {
                 } else if sym.llvm_name.contains("_ptr")
                     || sym.llvm_name.starts_with("%col_ref_")
                     || sym.llvm_name.starts_with("%str_var_")
+                    || sym.llvm_name.starts_with("%umo_slot_")
+                    || sym.llvm_name.starts_with("%slice_var_")
+                    || sym.llvm_name.starts_with("%map_var_")
                 {
                     preamble.push_str(&format!("  {} = alloca i8*\n", reg_name));
                 } else if sym.llvm_name.starts_with("%param_") {
@@ -1326,6 +1390,31 @@ impl<'a> VerifiedSynthesisEngine<'a> {
             ));
         }
 
+        // Generic SSA safety check: reject storing directly into a local `call` return register
+        // (e.g. `%t_0 = call i8* @__omni_input(...)` followed by `store i64 %t_1, i64* %t_0`),
+        // which is never a valid variable alloca and corrupts memory / masks hallucinations.
+        let mut call_result_regs = std::collections::HashSet::new();
+        for line in &exec_lines {
+            if let Some((lhs, rhs)) = line.split_once('=') {
+                let lhs_reg = lhs.trim();
+                if lhs_reg.starts_with('%') && rhs.trim().starts_with("call ") {
+                    call_result_regs.insert(lhs_reg);
+                }
+            } else if let Some(rest) = line.strip_prefix("store ") {
+                if let Some((_, ptr_part)) = rest.split_once(',') {
+                    if let Some(ptr_reg) = ptr_part.trim().split_whitespace().last() {
+                        if call_result_regs.contains(ptr_reg) {
+                            return Err(format!(
+                                "Semantic obligation violated: invalid store into call return register '{}' in synthesized block for '{}'.",
+                                ptr_reg,
+                                envelope.physical_source.as_deref().unwrap_or(&envelope.raw_intent).trim()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
         let phys_raw = envelope
             .physical_source
             .as_deref()
@@ -1471,15 +1560,79 @@ impl<'a> InferenceEngine for VerifiedSynthesisEngine<'a> {
             .iter()
             .find_map(|imp| imp.strip_prefix("__OMNI_SHORT_CIRCUIT_IR__:").map(|s| s.to_string()));
 
+        let active_triple = if envelope.target_abi.trim().is_empty() {
+            omni_runtime::host_target_triple()
+        } else {
+            envelope.target_abi.trim()
+        };
+
+        let build_harness = |sanitized: &str| -> String {
+            let (dyn_decls, body) = extract_declarations_and_body(sanitized);
+            let mut harness = String::new();
+            harness.push_str(&format!("target triple = \"{}\"\n\n", active_triple));
+            for sd in &envelope.struct_definitions {
+                let sd_trim = sd.trim();
+                if sd_trim.starts_with("%struct.") {
+                    harness.push_str(sd_trim);
+                    harness.push('\n');
+                }
+            }
+            harness.push_str(omni_runtime::runtime_llvm_declarations_for_triple(active_triple));
+            harness.push_str("\n");
+            for decl in &dyn_decls {
+                harness.push_str(decl);
+                harness.push('\n');
+            }
+            for imp in &envelope.import_chain {
+                if let Some(fn_name) = imp.strip_prefix("__OMNI_CARVED_FN__:") {
+                    if fn_name != envelope.enclosing_fn {
+                        harness.push_str(&format!(
+                            "declare i64 @__omni_fn_{}(i64, i64, i64, i64, i64, i64)\n",
+                            fn_name
+                        ));
+                    }
+                } else if let Some(rest) = imp.strip_prefix("__OMNI_C_SYM__:") {
+                    if let Some((_, c_proto)) = rest.split_once(':') {
+                        harness.push_str(&format!("declare {}\n", c_proto));
+                    }
+                } else if imp.contains("\"TcpHttpServerLoop\"") {
+                    harness.push_str("declare i32 @__omni_drilled_tcp_server_loop(i8*, i32)\n");
+                }
+            }
+            harness.push_str("\n");
+            harness.push_str(&header);
+            harness.push_str(&preamble);
+            harness.push_str(&body);
+            harness.push_str("\n  ret i32 0\n}\n");
+            harness
+        };
+
+        // Deterministic frontier short-circuit runs FIRST (0 LLM turns) when available and Clang-valid.
+        if let Some(ref sc_ir) = pre_assembled_sc {
+            let mut sanitized = sanitize_llvm_ir(sc_ir);
+            sanitized = Self::rectify_live_registers(&sanitized, &envelope.active_symbols);
+            sanitized = Self::alpha_rename_internal_labels(
+                &sanitized,
+                envelope.anchor_id.unwrap_or(envelope.next_ssa_idx),
+            );
+            sanitized = rectify_undeclared_fn_prefix_calls(
+                &sanitized,
+                &envelope.import_chain,
+                &envelope.enclosing_fn,
+            );
+            let full_harness = build_harness(&sanitized);
+            if self.verifier.verify_ir_for_target(&full_harness, Some(active_triple)).is_ok() {
+                return Ok(sanitized);
+            }
+        }
+
         for attempt in 0..self.max_retries {
+            if is_inference_cancelled() {
+                return Err(EngineError::InferenceFailed("Inference cancelled by Ctrl+C".to_string()));
+            }
             let feedback = if attempt > 0 { Some(last_error.as_str()) } else { None };
 
-            // Attempt 0 ALWAYS invokes the AI synthesis backend with `<drilled_context>` and `<live_registers>`.
-            // Only if Attempt 0 fails Clang verification or misses required frontier dataflow obligations
-            // does Attempt 1 engage the Secondary Layer's pre-assembled failover block.
-            let raw_ir = if attempt > 0 && pre_assembled_sc.is_some() {
-                pre_assembled_sc.clone().unwrap()
-            } else {
+            let raw_ir = {
                 let mut trial_env = envelope.clone();
                 let eff_temp = if attempt == 0 {
                     temp
@@ -1562,47 +1715,7 @@ impl<'a> InferenceEngine for VerifiedSynthesisEngine<'a> {
                 }
             }
             last_ir = sanitized.clone();
-            let active_triple = if envelope.target_abi.trim().is_empty() {
-                omni_runtime::host_target_triple()
-            } else {
-                envelope.target_abi.trim()
-            };
-            let (dyn_decls, body) = extract_declarations_and_body(&sanitized);
-
-            // Construct verification harness module with dynamic declares at module scope!
-            let mut harness = String::new();
-            harness.push_str(&format!("target triple = \"{}\"\n\n", active_triple));
-            for sd in &envelope.struct_definitions {
-                let sd_trim = sd.trim();
-                if sd_trim.starts_with("%struct.") {
-                    harness.push_str(sd_trim);
-                    harness.push('\n');
-                }
-            }
-            harness.push_str(omni_runtime::runtime_llvm_declarations_for_triple(active_triple));
-            harness.push_str("\n");
-            for decl in &dyn_decls {
-                harness.push_str(decl);
-                harness.push('\n');
-            }
-            for imp in &envelope.import_chain {
-                if let Some(fn_name) = imp.strip_prefix("__OMNI_CARVED_FN__:") {
-                    if fn_name != envelope.enclosing_fn {
-                        harness.push_str(&format!("declare i64 @__omni_fn_{}(i64, i64, i64, i64, i64, i64)\n", fn_name));
-                    }
-                } else if let Some(rest) = imp.strip_prefix("__OMNI_C_SYM__:") {
-                    if let Some((_, c_proto)) = rest.split_once(':') {
-                        harness.push_str(&format!("declare {}\n", c_proto));
-                    }
-                } else if imp.contains("\"TcpHttpServerLoop\"") {
-                    harness.push_str("declare i32 @__omni_drilled_tcp_server_loop(i8*, i32)\n");
-                }
-            }
-            harness.push_str("\n");
-            harness.push_str(&header);
-            harness.push_str(&preamble);
-            harness.push_str(&body);
-            harness.push_str("\n  ret i32 0\n}\n");
+            let harness = build_harness(&sanitized);
 
             // Verify syntactic/type well-formedness with Clang AND semantic obligations
             match self.verifier.verify_ir_for_target(&harness, Some(active_triple)) {
@@ -1809,7 +1922,7 @@ impl CandleGgufEngine {
             system_prefix_kv: std::sync::OnceLock::new(),
             model_path,
             system_prompt: dataset_generator::DEFAULT_IR_SYSTEM_PROMPT.to_string(),
-            sample_len: 128,
+            sample_len: 192,
             eos_token_id,
         })
     }
@@ -1823,7 +1936,7 @@ impl CandleGgufEngine {
             system_prefix_kv: std::sync::OnceLock::new(),
             model_path: PathBuf::from("[embedded:omni-coder.gguf]"),
             system_prompt: dataset_generator::DEFAULT_IR_SYSTEM_PROMPT.to_string(),
-            sample_len: 128,
+            sample_len: 192,
             eos_token_id,
         })
     }
@@ -1923,7 +2036,7 @@ impl CandleGgufEngine {
         let mut next_token = NativeGgufModel::sample_token(&logits, temp, &mut rng_state);
 
         let is_stop_token = |t: u32| -> bool {
-            t == self.eos_token_id || t == 151645 || t == 151643
+            t == self.eos_token_id || self.model.is_stop_token(t)
         };
 
         let mut generated_tokens = Vec::new();
@@ -1931,12 +2044,19 @@ impl CandleGgufEngine {
             generated_tokens.push(next_token);
         }
 
+        let mut scratch = DecodeScratch::new(&self.model.config, tokens.len() + max_tokens + 4);
         for step in 0..max_tokens {
+            if is_inference_cancelled() {
+                return Err(EngineError::InferenceFailed("Inference cancelled by Ctrl+C".to_string()));
+            }
             if is_stop_token(next_token) {
                 break;
             }
-            let logits = self.model.forward_token(next_token, tokens.len() + step, &mut kv, true);
-            next_token = NativeGgufModel::sample_token(&logits, temp, &mut rng_state);
+            self.model.forward_token_with_scratch(next_token, tokens.len() + step, &mut kv, &mut scratch, true, false);
+            if is_inference_cancelled() {
+                return Err(EngineError::InferenceFailed("Inference cancelled by Ctrl+C".to_string()));
+            }
+            next_token = NativeGgufModel::sample_token(&scratch.logits, temp, &mut rng_state);
             if is_stop_token(next_token) {
                 break;
             }
@@ -1988,13 +2108,21 @@ impl InferenceEngine for CandleGgufEngine {
         }
 
         let mut kv = NativeKvCache::from_prefix(prefix_kv, *prefix_len, total_prompt_len + self.sample_len + 4);
+        let mut scratch = DecodeScratch::new(&self.model.config, total_prompt_len + self.sample_len + 4);
         let mut rng_state: u64 = 299_792_458;
 
-        let logits = self.model.forward_prefill_batch(&suffix_tokens, *prefix_len, &mut kv);
+        if is_inference_cancelled() {
+            return Err(EngineError::InferenceFailed("Inference cancelled by Ctrl+C".to_string()));
+        }
+        let logits = self.model.forward_prefill_batch_ir(&suffix_tokens, *prefix_len, &mut kv);
+        let prefill_secs = synth_start.elapsed().as_secs_f64();
+        if is_inference_cancelled() {
+            return Err(EngineError::InferenceFailed("Inference cancelled by Ctrl+C".to_string()));
+        }
         let mut next_token = NativeGgufModel::sample_token(&logits, temp, &mut rng_state);
 
         let is_stop_token = |t: u32| -> bool {
-            t == self.eos_token_id || t == 151645 || t == 151643
+            t == self.eos_token_id || self.model.is_stop_token(t)
         };
 
         let mut generated_tokens = Vec::new();
@@ -2002,19 +2130,26 @@ impl InferenceEngine for CandleGgufEngine {
             generated_tokens.push(next_token);
         }
 
+        let decode_start = std::time::Instant::now();
         for step in 0..self.sample_len {
+            if is_inference_cancelled() {
+                return Err(EngineError::InferenceFailed("Inference cancelled by Ctrl+C".to_string()));
+            }
             if is_stop_token(next_token) {
                 break;
             }
-            let logits = self.model.forward_token(next_token, total_prompt_len + step, &mut kv, true);
-            next_token = NativeGgufModel::sample_token(&logits, temp, &mut rng_state);
+            self.model.forward_token_with_scratch(next_token, total_prompt_len + step, &mut kv, &mut scratch, true, true);
+            if is_inference_cancelled() {
+                return Err(EngineError::InferenceFailed("Inference cancelled by Ctrl+C".to_string()));
+            }
+            next_token = NativeGgufModel::sample_token(&scratch.logits, temp, &mut rng_state);
             if is_stop_token(next_token) {
                 break;
             }
             generated_tokens.push(next_token);
 
             // Early-stopping on explicit ChatML / task delimiters, blank-line block termination, or basic-block terminator
-            if generated_tokens.len() >= 6 && step % 2 == 0 {
+            if generated_tokens.len() >= 6 {
                 let curr_str = self.model.tokenizer.decode(&generated_tokens);
                 if curr_str.contains("<|im_end|>")
                     || curr_str.contains("</omni_ir_task>")
@@ -2045,7 +2180,8 @@ impl InferenceEngine for CandleGgufEngine {
                         .map(|dst| {
                             clean_probe.lines().any(|l| {
                                 let t = l.trim();
-                                !t.starts_with(';')
+                                !t.is_empty()
+                                    && !t.starts_with(';')
                                     && t.starts_with("store ")
                                     && t.contains(',')
                                     && t.contains('*')
@@ -2063,9 +2199,26 @@ impl InferenceEngine for CandleGgufEngine {
         let raw_output = self.model.tokenizer.decode(&generated_tokens);
 
         if verbose_synth {
+            let decode_secs = decode_start.elapsed().as_secs_f64();
+            let dec_tps = if decode_secs > 0.0 {
+                generated_tokens.len() as f64 / decode_secs
+            } else {
+                0.0
+            };
+            let pre_tps = if prefill_secs > 0.0 {
+                suffix_tokens.len() as f64 / prefill_secs
+            } else {
+                0.0
+            };
             eprintln!(
-                "     [Synth] Generated {} tokens in {:.2}s",
+                "     [Synth] Prefill: {:.2}s ({:.1} tok/s) | Decode: {} tok in {:.2}s ({:.1} tok/s) | LM-head vocab: {}/{} | Total: {:.2}s",
+                prefill_secs,
+                pre_tps,
                 generated_tokens.len(),
+                decode_secs,
+                dec_tps,
+                self.model.ir_vocab_ids.len(),
+                self.model.config.vocab_size,
                 synth_start.elapsed().as_secs_f64()
             );
         }

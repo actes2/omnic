@@ -61,13 +61,13 @@ where T : IComparable<T> {
     bool remove(T element) {
         current = root
         if current is None: return false
-        if current.data == key:
-            self.head = current.next
+        if current.data == element:
+            self.root = current.next
             current = None
             return true
 
         prev = None
-        while current != None and current.data != key:
+        while current != None and current.data != element:
             prev = current
             current = current.next
 

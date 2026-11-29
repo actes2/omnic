@@ -142,7 +142,7 @@ fn main() -> anyhow::Result<()> {
     let args = Cli::parse();
 
     match args.command {
-        Some(Commands::Repl) => run_repl()?,
+        Some(Commands::Repl) => run_repl(args.oenv.as_deref())?,
         Some(Commands::Check { source, json }) => {
             let has_errors = check_file(&source, json, &args.platform, args.oenv.as_deref())?;
             if has_errors {
@@ -205,7 +205,7 @@ fn main() -> anyhow::Result<()> {
                 build_file(source, &args.output, args.temp, args.opt_level, args.no_cache, &args.cache_dir, args.verbose, &args.device, &args.platform, args.auto_resolve_dependencies, args.oenv.as_deref())?;
             } else {
                 // If no arguments or subcommands provided, launch interactive REPL
-                run_repl()?;
+                run_repl(args.oenv.as_deref())?;
             }
         }
     }
@@ -760,10 +760,67 @@ fn compile_source(
                             .to_ascii_lowercase();
                         if s_ext == "h" || s_ext == "hpp" {
                             if !all_dependency_files.contains(&src) {
-                                all_dependency_files.push(src);
+                                all_dependency_files.push(src.clone());
                             }
                         } else if !foreign_c_files.contains(&src) {
-                            foreign_c_files.push(src);
+                            foreign_c_files.push(src.clone());
+                        }
+                        if matches!(s_ext.as_str(), "c" | "cpp" | "cc" | "h" | "hpp") {
+                            if let Ok(c_src) = fs::read_to_string(&src) {
+                                let c_ty_to_llvm = |raw: &str| -> &'static str {
+                                    let t = raw.trim();
+                                    if t.contains('*') || t.contains('[') {
+                                        "i8*"
+                                    } else if t == "void" {
+                                        "void"
+                                    } else if t.contains("double") || t.contains("float") {
+                                        "double"
+                                    } else if t.contains("64") || t.contains("size_t") || t.contains("long") {
+                                        "i64"
+                                    } else {
+                                        "i32"
+                                    }
+                                };
+                                for line in c_src.lines() {
+                                    let t = line.trim();
+                                    if t.is_empty()
+                                        || t.starts_with('#')
+                                        || t.starts_with("//")
+                                        || t.starts_with("/*")
+                                        || t.starts_with('*')
+                                        || t.starts_with("static ")
+                                    {
+                                        continue;
+                                    }
+                                    if let (Some(lp), Some(rp)) = (t.find('('), t.rfind(')')) {
+                                        if rp > lp && (t[rp + 1..].trim().starts_with('{') || t[rp + 1..].trim() == ";") {
+                                            let head = t[..lp].trim();
+                                            if let Some(sp) = head.rfind(|c: char| c.is_whitespace() || c == '*') {
+                                                let fn_name = head[sp + 1..].trim();
+                                                let ret_c = head[..=sp].trim();
+                                                if !fn_name.is_empty()
+                                                    && fn_name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                                                    && !matches!(fn_name, "if" | "for" | "while" | "switch" | "return")
+                                                    && !ret_c.is_empty()
+                                                {
+                                                    let llvm_ret = c_ty_to_llvm(ret_c);
+                                                    let params_str = t[lp + 1..rp].trim();
+                                                    let llvm_params: Vec<&'static str> = if params_str.is_empty() || params_str == "void" {
+                                                        Vec::new()
+                                                    } else {
+                                                        params_str.split(',').map(|p| c_ty_to_llvm(p)).collect()
+                                                    };
+                                                    let proto = format!("{} @{}({})", llvm_ret, fn_name, llvm_params.join(", "));
+                                                    let entry = format!("__OMNI_C_SYM__:{}:{}", fn_name, proto);
+                                                    if !collected_drilled_spines.contains(&entry) {
+                                                        collected_drilled_spines.push(entry);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     if verbose && !slice.external_frontier.is_empty() {
@@ -1049,43 +1106,20 @@ fn compile_source(
                     }
                 }
 
-                // Ingest pure-source crawled module items directly into AST
-                let mut all_sources_to_merge = walk.visited_files.clone();
-                if let Some(ref orig) = walk.resolved_origin {
-                    if !all_sources_to_merge.contains(orig) {
-                        all_sources_to_merge.push(orig.clone());
-                    }
-                }
+                // Unilateral Reference Tree ingestion via `SpineForestWalker` (AST-only seeds, zero prose splitting)
                 for trace in &walk.call_traces {
-                    for slice_line in &trace.drilled_code_slice {
-                        if !slice_line.starts_with("jvm_dispatch(")
-                            && !slice_line.starts_with("builtin::")
-                            && !collected_drilled_spines.contains(slice_line)
-                        {
-                            collected_drilled_spines.push(slice_line.clone());
-                        }
-                    }
                     if !target_symbols.contains(&trace.symbol) {
                         target_symbols.push(trace.symbol.clone());
                     }
-                    for hop in &trace.hop_chain {
-                        for word in hop.split(|c: char| !c.is_alphanumeric() && c != '_') {
-                            if !word.is_empty() && !target_symbols.contains(&word.to_string()) {
-                                target_symbols.push(word.to_string());
-                            }
-                        }
-                    }
                 }
-                // Sort sources so non-parallel submodules (e.g. prime.py, key.py) are ingested before parallel.py
-                all_sources_to_merge.sort_by(|a, b| {
-                    let a_par = a.to_string_lossy().contains("parallel");
-                    let b_par = b.to_string_lossy().contains("parallel");
-                    a_par.cmp(&b_par)
-                });
-                let mut sub_mods = Vec::new();
-                for vf in &all_sources_to_merge {
-                    let ext = vf.extension().and_then(|e| e.to_str()).unwrap_or("");
-                    if ext == "class" {
+                let mut ast_seeds = omni_parser::harvest_module_seed_symbols(&module);
+                for ts in &target_symbols {
+                    ast_seeds.insert(ts.clone());
+                }
+
+                // Binary JVM `.class` frontier decoding (non-source ecosystem)
+                for vf in &walk.visited_files {
+                    if vf.extension().and_then(|e| e.to_str()) == Some("class") {
                         if let Ok(methods) = omni_preamble::DependencyDriller::decode_jvm_class(vf) {
                             for (m_name, params, decompiled_expr) in methods {
                                 let body = if decompiled_expr.trim().starts_with("return") {
@@ -1095,97 +1129,105 @@ fn compile_source(
                                 };
                                 let func_src = format!("fn {}({}) {{\n  {}\n}}\n", m_name, params.join(", "), body);
                                 let sm = parser.parse_module(&mod_name, &func_src);
-                                sub_mods.push(sm);
-                            }
-                        }
-                    } else if ext == "rs" || ext == "py" || ext == "js" || ext == "go" || ext == "java" || ext == "cs" || ext == "lua" {
-                        if let Ok(raw_src) = fs::read_to_string(vf) {
-                            let src = if ext == "rs" {
-                                raw_src.split("\n#[cfg(test)]").next().unwrap_or(&raw_src).to_string()
-                            } else {
-                                raw_src
-                            };
-                            let mut sm = parser.parse_module(&mod_name, &src);
-                            sm.functions.retain(|f| {
-                                !f.annotations.iter().any(|a| a.target_expr == "test" || a.raw_syntax.contains("#[test]"))
-                            });
-                            if ext == "go" {
-                                // Go's compiler promotes escaping local addresses (`return &d`) to heap/arena allocations.
-                                for func in &mut sm.functions {
-                                    for op in &mut func.memory_ops {
-                                        if let omni_mem::UnifiedMemOp::EscapeScope { symbol, .. } = op {
-                                            *op = omni_mem::UnifiedMemOp::Alloc {
-                                                target: symbol.clone(),
-                                                size_bytes: "sizeof(GoEscape)".to_string(),
-                                                is_arena: true,
-                                            };
-                                        }
+                                for f in sm.functions {
+                                    if ast_seeds.contains(&f.name) && !module.functions.iter().any(|e| e.name == f.name) {
+                                        module.functions.push(f);
                                     }
-                                }
-                            }
-                            sub_mods.push(sm);
-                        }
-                    }
-                }
-
-                // Transitive reachability analysis across all crawled package submodules
-                let mut reach_set: std::collections::HashSet<String> = target_symbols.iter().cloned().collect();
-                let eff_alias = alias.as_deref().unwrap_or(&mod_name);
-                for ts in &target_symbols {
-                    reach_set.insert(format!("{}_{}", eff_alias, ts));
-                }
-                for word in source_content.split(|c: char| !c.is_alphanumeric() && c != '_') {
-                    if !word.is_empty() { reach_set.insert(word.to_string()); }
-                }
-
-                let mut changed = true;
-                while changed {
-                    changed = false;
-                    for sm in &sub_mods {
-                        for s in &sm.structs_and_classes {
-                            if reach_set.contains(&s.name) {
-                                for base in &s.base_classes {
-                                    if reach_set.insert(base.clone()) {
-                                        changed = true;
-                                    }
-                                }
-                                for m in &s.methods {
-                                    let before = reach_set.len();
-                                    omni_parser::harvest_called_symbols(&m.body, &mut reach_set);
-                                    if reach_set.len() > before {
-                                        changed = true;
-                                    }
-                                }
-                            }
-                        }
-                        for f in &sm.functions {
-                            if reach_set.contains(&f.name) {
-                                let before = reach_set.len();
-                                omni_parser::harvest_called_symbols(&f.body, &mut reach_set);
-                                if reach_set.len() > before {
-                                    changed = true;
                                 }
                             }
                         }
                     }
                 }
 
-                // Ingest all reachable classes, functions, and enums into module
-                for sm in sub_mods {
-                    for f in sm.functions {
-                        if reach_set.contains(&f.name) && !module.functions.iter().any(|existing| existing.name == f.name) {
-                            module.functions.push(f);
-                        }
+                // Pure-source unilateral forest walk across package boundaries with method-granular pruning
+                let eff_eco = if walk.ecosystem.is_empty() || walk.ecosystem == "polyglot" {
+                    ecosystem.clone()
+                } else {
+                    walk.ecosystem.clone()
+                };
+                let mut forest_walker = omni_parser::SpineForestWalker::new();
+                let ref_tree = forest_walker.walk_ecosystem_import(
+                    &mut driller,
+                    base_dir,
+                    &eff_eco,
+                    &mod_name,
+                    alias.as_deref(),
+                    &ast_seeds,
+                );
+
+                for bc in &ref_tree.frontier_breadcrumbs {
+                    if !collected_drilled_spines.contains(bc) {
+                        collected_drilled_spines.push(bc.clone());
                     }
-                    for s in sm.structs_and_classes {
-                        if reach_set.contains(&s.name) && !module.structs_and_classes.iter().any(|existing| existing.name == s.name) {
-                            module.structs_and_classes.push(s);
-                        }
+                }
+                for cf in &ref_tree.native_c_files {
+                    if is_native_linkable(cf) && !is_cpython_ext(cf) && !foreign_c_files.contains(cf) {
+                        foreign_c_files.push(cf.clone());
                     }
-                    for e in sm.enums {
-                        if reach_set.contains(&e.name) && !module.enums.iter().any(|existing| existing.name == e.name) {
-                            module.enums.push(e);
-                        }
+                    if !all_dependency_files.contains(cf) {
+                        all_dependency_files.push(cf.clone());
+                    }
+                }
+                for vf in &ref_tree.visited_files {
+                    if !all_dependency_files.contains(vf) {
+                        all_dependency_files.push(vf.clone());
+                    }
+                }
+                for f in ref_tree.functions {
+                    if !module.functions.iter().any(|existing| existing.name == f.name) {
+                        module.functions.push(f);
+                    }
+                }
+                for s in ref_tree.structs_and_classes {
+                    if !module.structs_and_classes.iter().any(|existing| existing.name == s.name) {
+                        module.structs_and_classes.push(s);
+                    }
+                }
+                for e in ref_tree.enums {
+                    if !module.enums.iter().any(|existing| existing.name == e.name) {
+                        module.enums.push(e);
+                    }
+                }
+                if !ref_tree.module_globals.is_empty() {
+                    // Hoist referenced foreign module-level global initializers into an internal
+                    // carved foreign-init function (`__omni_dep_init`) invoked at the start of `main`,
+                    // isolating each initializer in a try-guard so one unrelated stdlib metaprogramming
+                    // exception (e.g. `namedtuple(...)`) never aborts remaining global initializers.
+                    let guarded_globs: Vec<omni_parser::Statement> = ref_tree
+                        .module_globals
+                        .iter()
+                        .cloned()
+                        .map(|s| omni_parser::Statement::TryCatch {
+                            try_block: vec![s],
+                            catch_clauses: vec![omni_parser::CatchClause {
+                                exception_type: None,
+                                var_name: None,
+                                body: Vec::new(),
+                            }],
+                            finally_block: None,
+                        })
+                        .collect();
+                    if let Some(dep_init) = module.functions.iter_mut().find(|f| f.name == "__omni_dep_init") {
+                        dep_init.body.extend(guarded_globs);
+                    } else {
+                        module.functions.push(omni_parser::FunctionDef {
+                            name: "__omni_dep_init".to_string(),
+                            is_method: false,
+                            annotations: Vec::new(),
+                            params: Vec::new(),
+                            return_type: None,
+                            body: guarded_globs,
+                            memory_ops: Vec::new(),
+                        });
+                    }
+                    let mut hoisted = ref_tree.module_globals;
+                    hoisted.append(&mut module.top_level_statements);
+                    module.top_level_statements = hoisted;
+                }
+                if verbose && !ref_tree.frontier_breadcrumbs.is_empty() {
+                    println!("     [Reference Tree] Terminal Frontiers ({}):", ref_tree.frontier_breadcrumbs.len());
+                    for bc in ref_tree.frontier_breadcrumbs.iter().take(8) {
+                        println!("       -> {}", bc);
                     }
                 }
                 if verbose {
@@ -1244,8 +1286,9 @@ fn compile_source(
                 }
             }
             ImportDirective::FromDirectory { dir_path, symbols } => {
-                for sym_name in symbols {
-                    match carver.carve_symbol_from_dir(base_dir, &dir_path, &sym_name) {
+                let mut parsed_dir_files: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+                for sym_name in &symbols {
+                    match carver.carve_symbol_from_dir(base_dir, &dir_path, sym_name) {
                         Ok(sym) => {
                             if verbose {
                                 let uncaged_str = if sym.is_uncaged { " [UN-CAGED]" } else { "" };
@@ -1257,6 +1300,21 @@ fn compile_source(
                                     sym.language,
                                     uncaged_str
                                 );
+                            }
+                            if parsed_dir_files.insert(sym.source_file.clone()) {
+                                if let Ok(dep_src) = fs::read_to_string(&sym.source_file) {
+                                    let dep_mod = parser.parse_module(&sym.source_file.display().to_string(), &dep_src);
+                                    for cls in dep_mod.structs_and_classes {
+                                        if !module.structs_and_classes.iter().any(|c| c.name == cls.name) {
+                                            module.structs_and_classes.push(cls);
+                                        }
+                                    }
+                                    for f in dep_mod.functions {
+                                        if f.name != "main" && !module.functions.iter().any(|ef| ef.name == f.name) {
+                                            module.functions.push(f);
+                                        }
+                                    }
+                                }
                             }
                         }
                         Err(e) => {
@@ -1823,8 +1881,585 @@ fn repl_read_entry_piped(stdin: &io::Stdin) -> io::Result<ReplReadEvent> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ReplMemberKind {
+    Field,
+    Property,
+    Method,
+    Class,
+    Function,
+    Variable,
+    Module,
+    Command,
+}
+
+#[derive(Clone, Debug)]
+struct ReplMember {
+    name: String,
+    kind: ReplMemberKind,
+    type_hint: Option<String>,
+}
+
+#[derive(Default, Clone)]
+struct ReplCompletionIndex {
+    classes: std::collections::BTreeMap<String, Vec<ReplMember>>,
+    modules: std::collections::BTreeMap<String, Vec<ReplMember>>,
+    var_types: std::collections::BTreeMap<String, String>,
+    top_level: Vec<ReplMember>,
+}
+
+impl ReplCompletionIndex {
+    fn clear(&mut self) {
+        self.classes.clear();
+        self.modules.clear();
+        self.var_types.clear();
+        self.top_level.clear();
+    }
+
+    fn builtin_members(kind: &str) -> Vec<ReplMember> {
+        let names: &[&str] = match kind {
+            "str" => &[
+                "lower", "upper", "strip", "lstrip", "rstrip", "split", "rsplit", "join",
+                "replace", "find", "startswith", "endswith", "encode", "decode", "partition",
+                "rpartition", "isascii", "format",
+            ],
+            "list" => &["append", "extend", "pop", "copy", "clear", "insert", "remove", "reverse", "sort"],
+            "dict" => &["get", "keys", "values", "items", "pop", "setdefault", "update", "copy", "clear"],
+            _ => &[],
+        };
+        names
+            .iter()
+            .map(|n| ReplMember {
+                name: (*n).to_string(),
+                kind: ReplMemberKind::Method,
+                type_hint: None,
+            })
+            .collect()
+    }
+
+    fn update_from_session(
+        &mut self,
+        module: &omni_parser::OmniModule,
+        ir: &str,
+        session_stmts: &[String],
+        module_exports: &std::collections::BTreeMap<String, Vec<ReplMember>>,
+    ) {
+        self.clear();
+
+        // 1. Index all classes (direct members + base class lookup table)
+        let mut raw_classes: std::collections::HashMap<String, &omni_parser::ClassDef> =
+            std::collections::HashMap::new();
+        for cls in &module.structs_and_classes {
+            raw_classes.insert(cls.name.clone(), cls);
+        }
+
+        // Collect members per class including inherited members from base_classes (BFS, MRO order)
+        for cls in &module.structs_and_classes {
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut members: Vec<ReplMember> = Vec::new();
+            let mut queue: std::collections::VecDeque<&omni_parser::ClassDef> =
+                std::collections::VecDeque::new();
+            let mut visited_cls: std::collections::HashSet<String> = std::collections::HashSet::new();
+            queue.push_back(cls);
+            while let Some(c) = queue.pop_front() {
+                if !visited_cls.insert(c.name.clone()) {
+                    continue;
+                }
+                for f in &c.fields {
+                    if seen.insert(f.name.clone()) {
+                        let th = f.type_hint.clone().or_else(|| {
+                            f.default_val.as_deref().and_then(|dv| {
+                                let t = dv.trim();
+                                if let Some(lp) = t.find('(') {
+                                    let head = t[..lp].trim().rsplit('.').next().unwrap_or("");
+                                    if raw_classes.contains_key(head) {
+                                        return Some(head.to_string());
+                                    }
+                                }
+                                None
+                            })
+                        });
+                        members.push(ReplMember {
+                            name: f.name.clone(),
+                            kind: ReplMemberKind::Field,
+                            type_hint: th,
+                        });
+                    }
+                }
+                for m in &c.methods {
+                    let is_prop = m.annotations.iter().any(|a| a.target_expr.trim().ends_with("property"));
+                    if seen.insert(m.name.clone()) {
+                        members.push(ReplMember {
+                            name: m.name.clone(),
+                            kind: if is_prop {
+                                ReplMemberKind::Property
+                            } else {
+                                ReplMemberKind::Method
+                            },
+                            type_hint: m.return_type.clone(),
+                        });
+                    }
+                    // Also harvest `self.<field> = ...` assignments inside `__init__`
+                    if m.name == "__init__" {
+                        for st in &m.body {
+                            if let omni_parser::Statement::Assign { target, expr, .. } = st {
+                                if let Some(fld) = target.strip_prefix("self.") {
+                                    if !fld.contains('.') && seen.insert(fld.to_string()) {
+                                        let th = Self::infer_rhs_class(expr, &raw_classes, module, 0);
+                                        members.push(ReplMember {
+                                            name: fld.to_string(),
+                                            kind: ReplMemberKind::Field,
+                                            type_hint: th,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for base in &c.base_classes {
+                    let bleaf = base.trim().rsplit('.').next().unwrap_or(base.trim());
+                    if let Some(bc) = raw_classes.get(bleaf) {
+                        queue.push_back(bc);
+                    }
+                }
+            }
+            members.sort_by(|a, b| a.name.cmp(&b.name));
+            self.classes.insert(cls.name.clone(), members);
+        }
+
+        // 2. Index imported module aliases -> exported functions + classes
+        let mut all_exports: Vec<ReplMember> = Vec::new();
+        let mut seen_exp: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for f in &module.functions {
+            if f.name != "main" && !f.name.starts_with("__omni_") && seen_exp.insert(f.name.clone()) {
+                all_exports.push(ReplMember {
+                    name: f.name.clone(),
+                    kind: ReplMemberKind::Function,
+                    type_hint: f.return_type.clone(),
+                });
+            }
+        }
+        for cls in &module.structs_and_classes {
+            if seen_exp.insert(cls.name.clone()) {
+                all_exports.push(ReplMember {
+                    name: cls.name.clone(),
+                    kind: ReplMemberKind::Class,
+                    type_hint: Some(cls.name.clone()),
+                });
+            }
+        }
+        all_exports.sort_by(|a, b| a.name.cmp(&b.name));
+        for imp in &module.imports {
+            let alias = match imp {
+                ImportDirective::Ecosystem { module: m, alias, .. } => {
+                    alias.clone().unwrap_or_else(|| m.rsplit('.').next().unwrap_or(m).to_string())
+                }
+                ImportDirective::FileAlias { path, alias } | ImportDirective::DirectoryAlias { path, alias } => {
+                    alias.clone().unwrap_or_else(|| {
+                        path.file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_string()
+                    })
+                }
+                ImportDirective::FromDirectory { .. } => String::new(),
+            };
+            if !alias.is_empty() {
+                if let Some(mod_syms) = module_exports.get(&alias) {
+                    if !mod_syms.is_empty() {
+                        self.modules.insert(alias, mod_syms.clone());
+                        continue;
+                    }
+                }
+                self.modules.insert(alias, all_exports.clone());
+            }
+        }
+
+        // 3. Infer REPL variable types from `@__omni_fn_main` LLVM IR + session statements
+        if let Some(main_pos) = ir.find("define i32 @__omni_fn_main(") {
+            let main_end = ir[main_pos..].find("\n}\n").map(|o| main_pos + o).unwrap_or(ir.len());
+            let main_ir = &ir[main_pos..main_end];
+            for line in main_ir.lines() {
+                let t = line.trim();
+                if let Some((lhs, rhs)) = t.split_once(" = alloca ") {
+                    let rhs_t = rhs.trim();
+                    if let Some(rest) = lhs.strip_prefix("%sptr_var_") {
+                        if let Some(var_name) = rest.rsplit_once('_').map(|(v, _)| v) {
+                            if let Some(cls) = rhs_t.strip_prefix("%struct.").and_then(|s| s.strip_suffix('*')) {
+                                self.var_types.insert(var_name.to_string(), cls.to_string());
+                            }
+                        }
+                    } else if let Some(rest) = lhs.strip_prefix("%str_var_") {
+                        if let Some(var_name) = rest.rsplit_once('_').map(|(v, _)| v) {
+                            self.var_types.entry(var_name.to_string()).or_insert_with(|| "str".to_string());
+                        }
+                    } else if let Some(rest) = lhs.strip_prefix("%slice_var_") {
+                        if let Some(var_name) = rest.rsplit_once('_').map(|(v, _)| v) {
+                            self.var_types.entry(var_name.to_string()).or_insert_with(|| "list".to_string());
+                        }
+                    } else if let Some(rest) = lhs.strip_prefix("%map_var_") {
+                        if let Some(var_name) = rest.rsplit_once('_').map(|(v, _)| v) {
+                            self.var_types.entry(var_name.to_string()).or_insert_with(|| "dict".to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Also infer dynamic-return variable types from `var = expr` in session_stmts
+        for stmt in session_stmts {
+            if let Some((lhs, rhs)) = stmt.split_once('=') {
+                let var = lhs.trim();
+                if !var.is_empty()
+                    && var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && !rhs.starts_with('=')
+                {
+                    if !self.var_types.contains_key(var) {
+                        if let Some(cls) = Self::infer_rhs_class(rhs.trim(), &raw_classes, module, 0) {
+                            self.var_types.insert(var.to_string(), cls);
+                        } else {
+                            self.var_types.insert(var.to_string(), "any".to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Build top-level completion list
+        let mut seen_top: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (v, ty) in &self.var_types {
+            if seen_top.insert(v.clone()) {
+                self.top_level.push(ReplMember {
+                    name: v.clone(),
+                    kind: ReplMemberKind::Variable,
+                    type_hint: Some(ty.clone()),
+                });
+            }
+        }
+        for m in self.modules.keys() {
+            if seen_top.insert(m.clone()) {
+                self.top_level.push(ReplMember {
+                    name: m.clone(),
+                    kind: ReplMemberKind::Module,
+                    type_hint: None,
+                });
+            }
+        }
+        for c in self.classes.keys() {
+            if seen_top.insert(c.clone()) {
+                self.top_level.push(ReplMember {
+                    name: c.clone(),
+                    kind: ReplMemberKind::Class,
+                    type_hint: Some(c.clone()),
+                });
+            }
+        }
+        for f in &module.functions {
+            if f.name != "main" && !f.name.starts_with("__omni_") && seen_top.insert(f.name.clone()) {
+                self.top_level.push(ReplMember {
+                    name: f.name.clone(),
+                    kind: ReplMemberKind::Function,
+                    type_hint: f.return_type.clone(),
+                });
+            }
+        }
+        for cmd in &[":help", ":ir", ":list", ":history", ":clear", ":reset", ":disambig", ":quit"] {
+            self.top_level.push(ReplMember {
+                name: (*cmd).to_string(),
+                kind: ReplMemberKind::Command,
+                type_hint: None,
+            });
+        }
+        self.top_level.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+
+    fn infer_rhs_class(
+        rhs: &str,
+        raw_classes: &std::collections::HashMap<String, &omni_parser::ClassDef>,
+        module: &omni_parser::OmniModule,
+        depth: usize,
+    ) -> Option<String> {
+        if depth > 6 {
+            return None;
+        }
+        let t = rhs.trim();
+        if (t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')) {
+            return Some("str".to_string());
+        }
+        if t.starts_with('[') && t.ends_with(']') {
+            return Some("list".to_string());
+        }
+        if t.starts_with('{') && t.ends_with('}') {
+            return Some("dict".to_string());
+        }
+        if let Some(lp) = t.find('(') {
+            let callee = t[..lp].trim();
+            let leaf = callee.rsplit('.').next().unwrap_or(callee).trim();
+            if raw_classes.contains_key(leaf) {
+                return Some(leaf.to_string());
+            }
+            // Trace function / method return statements up to 6 hops (e.g., requests.get -> request -> Session.request -> send -> build_response -> Response)
+            if let Some(f) = module.functions.iter().find(|f| f.name == leaf) {
+                if let Some(ref rt) = f.return_type {
+                    let rl = rt.trim().rsplit('.').next().unwrap_or(rt.trim());
+                    if raw_classes.contains_key(rl) {
+                        return Some(rl.to_string());
+                    }
+                }
+                if let Some(cls) = Self::infer_body_return_class(&f.body, raw_classes, module, depth + 1) {
+                    return Some(cls);
+                }
+            }
+            for c in &module.structs_and_classes {
+                if let Some(m) = c.methods.iter().find(|m| m.name == leaf) {
+                    if let Some(ref rt) = m.return_type {
+                        let rl = rt.trim().rsplit('.').next().unwrap_or(rt.trim());
+                        if raw_classes.contains_key(rl) {
+                            return Some(rl.to_string());
+                        }
+                    }
+                    if let Some(cls) = Self::infer_body_return_class(&m.body, raw_classes, module, depth + 1) {
+                        return Some(cls);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn infer_body_return_class(
+        stmts: &[omni_parser::Statement],
+        raw_classes: &std::collections::HashMap<String, &omni_parser::ClassDef>,
+        module: &omni_parser::OmniModule,
+        depth: usize,
+    ) -> Option<String> {
+        let mut local_types: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        for st in stmts {
+            match st {
+                omni_parser::Statement::Assign { target, expr, .. } => {
+                    if let Some(cls) = Self::infer_rhs_class(expr, raw_classes, module, depth) {
+                        local_types.insert(target.clone(), cls);
+                    }
+                }
+                omni_parser::Statement::Return { expr: Some(e) } => {
+                    let et = e.trim();
+                    if let Some(cls) = local_types.get(et) {
+                        return Some(cls.clone());
+                    }
+                    if let Some(cls) = Self::infer_rhs_class(et, raw_classes, module, depth) {
+                        return Some(cls);
+                    }
+                }
+                omni_parser::Statement::If { then_branch, else_branch, .. } => {
+                    if let Some(cls) = Self::infer_body_return_class(then_branch, raw_classes, module, depth) {
+                        return Some(cls);
+                    }
+                    if let Some(eb) = else_branch {
+                        if let Some(cls) = Self::infer_body_return_class(eb, raw_classes, module, depth) {
+                            return Some(cls);
+                        }
+                    }
+                }
+                omni_parser::Statement::TryCatch { try_block, .. } => {
+                    if let Some(cls) = Self::infer_body_return_class(try_block, raw_classes, module, depth) {
+                        return Some(cls);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn resolve_chain_members(&self, chain: &str) -> Vec<ReplMember> {
+        let parts: Vec<&str> = chain.split('.').filter(|p| !p.is_empty()).collect();
+        if parts.is_empty() {
+            return Vec::new();
+        }
+        let root = parts[0];
+        // Determine root class or module
+        let mut cur_cls: Option<String> = if self.classes.contains_key(root) {
+            Some(root.to_string())
+        } else if let Some(ty) = self.var_types.get(root) {
+            Some(ty.clone())
+        } else if parts.len() == 1 {
+            if let Some(mod_members) = self.modules.get(root) {
+                return mod_members.clone();
+            }
+            None
+        } else {
+            None
+        };
+
+        for step in &parts[1..] {
+            let Some(ref cname) = cur_cls else { return Vec::new(); };
+            let next_ty = self
+                .classes
+                .get(cname)
+                .and_then(|ms| ms.iter().find(|m| m.name == *step))
+                .and_then(|m| m.type_hint.clone());
+            cur_cls = next_ty;
+        }
+
+        match cur_cls.as_deref() {
+            Some("str") => Self::builtin_members("str"),
+            Some("list") => Self::builtin_members("list"),
+            Some("dict") => Self::builtin_members("dict"),
+            Some(cls) => self.classes.get(cls).cloned().unwrap_or_default(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Returns `(replace_start_byte_idx, matching_members)` for the token immediately before `cursor`.
+    fn complete(&self, buf: &str, cursor: usize) -> Option<(usize, Vec<ReplMember>)> {
+        let before = &buf[..cursor];
+        let line_start = before.rfind('\n').map(|p| p + 1).unwrap_or(0);
+        let line_before = &before[line_start..];
+        if line_before.trim().is_empty() {
+            return None;
+        }
+        // Scan backwards over identifier/dot/colon characters
+        let token_start_rel = line_before
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == ':'))
+            .map(|p| p + 1)
+            .unwrap_or(0);
+        let token = &line_before[token_start_rel..];
+        if token.is_empty() {
+            return None;
+        }
+
+        if let Some(dot_pos) = token.rfind('.') {
+            let receiver = &token[..dot_pos];
+            let prefix = &token[dot_pos + 1..];
+            let replace_start = line_start + token_start_rel + dot_pos + 1;
+            let show_dunder = prefix.starts_with('_');
+            let members: Vec<ReplMember> = self
+                .resolve_chain_members(receiver)
+                .into_iter()
+                .filter(|m| {
+                    if !show_dunder && m.name.starts_with('_') {
+                        return false;
+                    }
+                    m.name.starts_with(prefix)
+                })
+                .collect();
+            Some((replace_start, members))
+        } else {
+            let replace_start = line_start + token_start_rel;
+            let members: Vec<ReplMember> = self
+                .top_level
+                .iter()
+                .filter(|m| m.name.starts_with(token))
+                .cloned()
+                .collect();
+            Some((replace_start, members))
+        }
+    }
+
+    fn longest_common_prefix(items: &[ReplMember]) -> String {
+        if items.is_empty() {
+            return String::new();
+        }
+        let mut pref = items[0].name.clone();
+        for m in &items[1..] {
+            while !m.name.starts_with(&pref) {
+                pref.pop();
+                if pref.is_empty() {
+                    return pref;
+                }
+            }
+        }
+        pref
+    }
+
+    fn terminal_cols() -> usize {
+        #[cfg(unix)]
+        {
+            #[repr(C)]
+            struct Winsize {
+                ws_row: u16,
+                ws_col: u16,
+                ws_xpixel: u16,
+                ws_ypixel: u16,
+            }
+            unsafe extern "C" {
+                fn ioctl(fd: i32, request: u64, ...) -> i32;
+            }
+            #[cfg(target_os = "macos")]
+            const TIOCGWINSZ: u64 = 0x40087468;
+            #[cfg(not(target_os = "macos"))]
+            const TIOCGWINSZ: u64 = 0x5413;
+            let mut ws = Winsize { ws_row: 0, ws_col: 0, ws_xpixel: 0, ws_ypixel: 0 };
+            if unsafe { ioctl(1, TIOCGWINSZ, &mut ws as *mut Winsize) } == 0 && ws.ws_col >= 20 {
+                return ws.ws_col as usize;
+            }
+        }
+        std::env::var("COLUMNS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&c| c >= 20)
+            .unwrap_or(80)
+    }
+
+    fn render_menu(out: &mut io::Stdout, items: &[ReplMember]) -> io::Result<usize> {
+        const MAX_SHOW: usize = 40;
+        let term_cols = Self::terminal_cols();
+        let usable = term_cols.max(16);
+        let shown = items.len().min(MAX_SHOW);
+        let max_label = items[..shown]
+            .iter()
+            .map(|m| {
+                let extra = match m.kind {
+                    ReplMemberKind::Method | ReplMemberKind::Function => 2,
+                    ReplMemberKind::Module => 1,
+                    _ => 0,
+                };
+                m.name.chars().count() + extra
+            })
+            .max()
+            .unwrap_or(8);
+        let col_w = (max_label + 3).min(usable).max(8);
+        let cols = (usable / col_w).max(1).min(6);
+        let mut rows_printed = 0usize;
+        for chunk in items[..shown].chunks(cols) {
+            write!(out, "\r\n")?;
+            rows_printed += 1;
+            let last_i = chunk.len().saturating_sub(1);
+            for (ci, m) in chunk.iter().enumerate() {
+                let (color, suffix) = match m.kind {
+                    ReplMemberKind::Method | ReplMemberKind::Function => ("\x1b[33m", "()"),
+                    ReplMemberKind::Property => ("\x1b[36m", ""),
+                    ReplMemberKind::Field => ("\x1b[96m", ""),
+                    ReplMemberKind::Class => ("\x1b[1;32m", ""),
+                    ReplMemberKind::Module => ("\x1b[35m", "."),
+                    ReplMemberKind::Variable => ("\x1b[37m", ""),
+                    ReplMemberKind::Command => ("\x1b[1;36m", ""),
+                };
+                let mut label = format!("{}{}", m.name, suffix);
+                let max_cell = if ci == last_i { usable.saturating_sub(ci * col_w) } else { col_w.saturating_sub(1) };
+                if label.chars().count() > max_cell && max_cell >= 2 {
+                    label = format!("{}…", label.chars().take(max_cell - 1).collect::<String>());
+                }
+                if ci == last_i {
+                    write!(out, "{}{}\x1b[0m", color, label)?;
+                } else {
+                    let pad = col_w.saturating_sub(label.chars().count()).max(1);
+                    write!(out, "{}{}\x1b[0m{}", color, label, " ".repeat(pad))?;
+                }
+            }
+        }
+        if items.len() > MAX_SHOW {
+            let msg = format!("... (+{} more)", items.len() - MAX_SHOW);
+            write!(out, "\r\n\x1b[90m{}\x1b[0m", &msg[..msg.len().min(usable)])?;
+            rows_printed += 1;
+        }
+        Ok(rows_printed)
+    }
+}
+
 #[cfg(unix)]
-fn repl_read_entry_tty(history: &ReplHistory) -> io::Result<ReplReadEvent> {
+fn repl_read_entry_tty(history: &ReplHistory, completions: &ReplCompletionIndex) -> io::Result<ReplReadEvent> {
     use std::io::Read;
 
     let _raw = RawTermGuard::enter()?;
@@ -1984,11 +2619,44 @@ fn repl_read_entry_tty(history: &ReplHistory) -> io::Result<ReplReadEvent> {
                     return Ok(ReplReadEvent::Input(buf.trim_end().to_string()));
                 }
             }
-            // Tab -> insert 4 spaces
+            // Tab -> smart completion on classes/objects/modules/symbols, or 4-space indent at line start
             0x09 => {
-                buf.insert_str(cursor, "    ");
-                cursor += 4;
-                redraw(&mut stdout, &buf, cursor, &mut prev_cursor_row)?;
+                if let Some((replace_start, matches)) = completions.complete(&buf, cursor) {
+                    if matches.len() == 1 {
+                        let repl = &matches[0].name;
+                        buf.replace_range(replace_start..cursor, repl);
+                        cursor = replace_start + repl.len();
+                        redraw(&mut stdout, &buf, cursor, &mut prev_cursor_row)?;
+                    } else if matches.len() > 1 {
+                        let lcp = ReplCompletionIndex::longest_common_prefix(&matches);
+                        let cur_typed_len = cursor.saturating_sub(replace_start);
+                        if lcp.len() > cur_typed_len {
+                            buf.replace_range(replace_start..cursor, &lcp);
+                            cursor = replace_start + lcp.len();
+                        }
+                        redraw(&mut stdout, &buf, cursor, &mut prev_cursor_row)?;
+                        // Move to bottom of multi-line buffer, render completion grid, then move cursor back
+                        let total_rows = buf.bytes().filter(|&x| x == b'\n').count();
+                        let down_to_end = total_rows.saturating_sub(prev_cursor_row);
+                        if down_to_end > 0 {
+                            write!(stdout, "\x1b[{}B", down_to_end)?;
+                        }
+                        let menu_rows = ReplCompletionIndex::render_menu(&mut stdout, &matches)?;
+                        let move_up_back = menu_rows + down_to_end;
+                        if move_up_back > 0 {
+                            write!(stdout, "\x1b[{}A", move_up_back)?;
+                        }
+                        let prefix = &buf[..cursor];
+                        let last_nl = prefix.rfind('\n').map(|p| p + 1).unwrap_or(0);
+                        let col_chars = prefix[last_nl..].chars().count();
+                        write!(stdout, "\r\x1b[{}C", 6 + col_chars)?;
+                        stdout.flush()?;
+                    }
+                } else {
+                    buf.insert_str(cursor, "    ");
+                    cursor += 4;
+                    redraw(&mut stdout, &buf, cursor, &mut prev_cursor_row)?;
+                }
             }
             // Backspace (0x7F or 0x08)
             0x7F | 0x08 => {
@@ -2019,9 +2687,20 @@ fn repl_read_entry_tty(history: &ReplHistory) -> io::Result<ReplReadEvent> {
                         continue;
                     }
                     match seq2[0] {
-                        // Up Arrow -> previous history entry
+                        // Up Arrow -> move up a line within multi-line buffer, or previous history entry from row 0
                         b'A' => {
-                            if !history.entries.is_empty() {
+                            if let Some(cur_nl) = buf[..cursor].rfind('\n') {
+                                let col_chars = buf[cur_nl + 1..cursor].chars().count();
+                                let prev_start = buf[..cur_nl].rfind('\n').map(|p| p + 1).unwrap_or(0);
+                                let prev_line = &buf[prev_start..cur_nl];
+                                let byte_off = prev_line
+                                    .char_indices()
+                                    .nth(col_chars)
+                                    .map(|(idx, _)| idx)
+                                    .unwrap_or(prev_line.len());
+                                cursor = prev_start + byte_off;
+                                redraw(&mut stdout, &buf, cursor, &mut prev_cursor_row)?;
+                            } else if !history.entries.is_empty() {
                                 let next_idx = match hist_idx {
                                     None => {
                                         draft_before_hist = buf.clone();
@@ -2036,9 +2715,25 @@ fn repl_read_entry_tty(history: &ReplHistory) -> io::Result<ReplReadEvent> {
                                 redraw(&mut stdout, &buf, cursor, &mut prev_cursor_row)?;
                             }
                         }
-                        // Down Arrow -> next history entry (or restore draft)
+                        // Down Arrow -> move down a line within multi-line buffer, or next history entry from last row
                         b'B' => {
-                            if let Some(idx) = hist_idx {
+                            if let Some(rel_nl) = buf[cursor..].find('\n') {
+                                let cur_line_start = buf[..cursor].rfind('\n').map(|p| p + 1).unwrap_or(0);
+                                let col_chars = buf[cur_line_start..cursor].chars().count();
+                                let next_start = cursor + rel_nl + 1;
+                                let next_end = buf[next_start..]
+                                    .find('\n')
+                                    .map(|p| next_start + p)
+                                    .unwrap_or(buf.len());
+                                let next_line = &buf[next_start..next_end];
+                                let byte_off = next_line
+                                    .char_indices()
+                                    .nth(col_chars)
+                                    .map(|(idx, _)| idx)
+                                    .unwrap_or(next_line.len());
+                                cursor = next_start + byte_off;
+                                redraw(&mut stdout, &buf, cursor, &mut prev_cursor_row)?;
+                            } else if let Some(idx) = hist_idx {
                                 if idx + 1 < history.entries.len() {
                                     hist_idx = Some(idx + 1);
                                     buf = history.entries[idx + 1].clone();
@@ -2105,6 +2800,37 @@ fn repl_read_entry_tty(history: &ReplHistory) -> io::Result<ReplReadEvent> {
                                     cursor = buf[cursor..].find('\n').map(|p| cursor + p).unwrap_or(buf.len());
                                     redraw(&mut stdout, &buf, cursor, &mut prev_cursor_row)?;
                                 }
+                                b"1;5A" | b"1;3A" => {
+                                    // Ctrl+Up / Alt+Up -> force previous history entry
+                                    if !history.entries.is_empty() {
+                                        let next_idx = match hist_idx {
+                                            None => {
+                                                draft_before_hist = buf.clone();
+                                                history.entries.len() - 1
+                                            }
+                                            Some(0) => 0,
+                                            Some(idx) => idx - 1,
+                                        };
+                                        hist_idx = Some(next_idx);
+                                        buf = history.entries[next_idx].clone();
+                                        cursor = buf.len();
+                                        redraw(&mut stdout, &buf, cursor, &mut prev_cursor_row)?;
+                                    }
+                                }
+                                b"1;5B" | b"1;3B" => {
+                                    // Ctrl+Down / Alt+Down -> force next history entry
+                                    if let Some(idx) = hist_idx {
+                                        if idx + 1 < history.entries.len() {
+                                            hist_idx = Some(idx + 1);
+                                            buf = history.entries[idx + 1].clone();
+                                        } else {
+                                            hist_idx = None;
+                                            buf = draft_before_hist.clone();
+                                        }
+                                        cursor = buf.len();
+                                        redraw(&mut stdout, &buf, cursor, &mut prev_cursor_row)?;
+                                    }
+                                }
                                 b"1;5C" => {
                                     // Ctrl+Right -> jump word right
                                     let mut p = cursor;
@@ -2166,11 +2892,391 @@ fn repl_read_entry_tty(history: &ReplHistory) -> io::Result<ReplReadEvent> {
 }
 
 #[cfg(not(unix))]
-fn repl_read_entry_tty(_history: &ReplHistory) -> io::Result<ReplReadEvent> {
+fn repl_read_entry_tty(_history: &ReplHistory, _completions: &ReplCompletionIndex) -> io::Result<ReplReadEvent> {
     repl_read_entry_piped(&io::stdin())
 }
 
-fn run_repl() -> anyhow::Result<()> {
+#[cfg(unix)]
+struct ReplSigintGuard {
+    prev_handler: usize,
+}
+
+#[cfg(unix)]
+extern "C" fn repl_sigint_handler(_sig: i32) {
+    omni_engine::request_inference_cancel();
+}
+
+#[cfg(unix)]
+impl ReplSigintGuard {
+    fn install() -> Self {
+        unsafe extern "C" {
+            fn signal(sig: i32, handler: usize) -> usize;
+        }
+        const SIGINT: i32 = 2;
+        let prev = unsafe { signal(SIGINT, repl_sigint_handler as *const () as usize) };
+        Self { prev_handler: prev }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ReplSigintGuard {
+    fn drop(&mut self) {
+        unsafe extern "C" {
+            fn signal(sig: i32, handler: usize) -> usize;
+        }
+        const SIGINT: i32 = 2;
+        unsafe {
+            signal(SIGINT, self.prev_handler);
+        }
+    }
+}
+
+struct ReplImportArtifacts {
+    drilled_spines: Vec<String>,
+    user_defined_fns: std::collections::HashSet<String>,
+    foreign_syms: std::collections::HashSet<String>,
+    foreign_c_files: Vec<PathBuf>,
+    all_dependency_files: Vec<PathBuf>,
+    module_exports: std::collections::BTreeMap<String, Vec<ReplMember>>,
+}
+
+/// Runs `DependencyDriller` + `SpineForestWalker` + `SymbolCarver` for REPL imports
+/// without creating any directories or artifacts in the current working directory.
+fn ingest_repl_imports(
+    parser: &OmniParser,
+    module: &mut omni_parser::OmniModule,
+    source_content: &str,
+    base_dir: &Path,
+    target_platform: &TargetPlatform,
+    effective_oenv: Option<&PathBuf>,
+) -> ReplImportArtifacts {
+    let user_defined_fns: std::collections::HashSet<String> =
+        module.functions.iter().map(|f| f.name.clone()).collect();
+    let mut drilled_spines: Vec<String> = Vec::new();
+    let mut foreign_syms: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut foreign_c_files: Vec<PathBuf> = Vec::new();
+    let mut all_dependency_files: Vec<PathBuf> = Vec::new();
+    let mut module_exports: std::collections::BTreeMap<String, Vec<ReplMember>> =
+        std::collections::BTreeMap::new();
+
+    if module.imports.is_empty() {
+        return ReplImportArtifacts {
+            drilled_spines,
+            user_defined_fns,
+            foreign_syms,
+            foreign_c_files,
+            all_dependency_files,
+            module_exports,
+        };
+    }
+
+    let is_cpython_ext = |p: &Path| -> bool {
+        let s = p.to_string_lossy();
+        s.contains(".cpython-")
+            || s.contains(".abi3.")
+            || s.contains("lib-dynload")
+            || s.ends_with(".pyd")
+    };
+    let is_native_linkable = |p: &Path| -> bool {
+        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "c" | "cc" | "cpp" | "ll" | "bc" | "o" | "obj" | "so" | "dylib" | "tbd" | "a" | "lib" | "dll"
+        ) || fname.contains(".so.")
+    };
+
+    let mut driller = DependencyDriller::new()
+        .with_oenv(effective_oenv.cloned())
+        .with_platform(target_platform.clone());
+    let carver = SymbolCarver::new();
+    let pending_imports = module.imports.clone();
+
+    for imp in pending_imports {
+        if omni_preamble::extract_builtin_hal_import(&imp).is_some() {
+            continue;
+        }
+        match imp {
+            ImportDirective::Ecosystem { ecosystem, module: mod_name, alias } => {
+                let mut target_symbols =
+                    omni_preamble::DependencyDriller::extract_dotted_symbols(source_content);
+                if let Some(ref sym) = alias {
+                    if !target_symbols.contains(sym) {
+                        target_symbols.push(sym.clone());
+                    }
+                }
+                let mut walk = driller.crawl_ecosystem_import(
+                    base_dir,
+                    &ecosystem,
+                    &mod_name,
+                    &target_symbols,
+                );
+                if walk.resolved_origin.is_none() && walk.resolution_source == "unresolved" {
+                    let dial_opt = if ecosystem != "polyglot" && ecosystem != "unknown" {
+                        Some(ecosystem.clone())
+                    } else {
+                        omni_preamble::static_infer_dialect(source_content, &mod_name)
+                    };
+                    if let Some(ref dial) = dial_opt {
+                        if ecosystem == "polyglot" || ecosystem == "unknown" {
+                            walk = driller.crawl_ecosystem_import(base_dir, dial, &mod_name, &target_symbols);
+                        }
+                        if walk.resolved_origin.is_none() && walk.resolution_source == "unresolved" {
+                            eprintln!(
+                                "[REPL] Missing dependency '{}' ({}) in oenv / ~/.omnicache / host. Install with: omnic install '{}' {}",
+                                mod_name, dial, dial, mod_name
+                            );
+                        }
+                    }
+                }
+
+                for trace in &walk.call_traces {
+                    if !target_symbols.contains(&trace.symbol) {
+                        target_symbols.push(trace.symbol.clone());
+                    }
+                }
+                for f in &walk.visited_files {
+                    if !all_dependency_files.contains(f) {
+                        all_dependency_files.push(f.clone());
+                    }
+                    if is_native_linkable(f) && !is_cpython_ext(f) && !foreign_c_files.contains(f) {
+                        foreign_c_files.push(f.clone());
+                    }
+                }
+                if let Some(ref orig) = walk.resolved_origin {
+                    if !all_dependency_files.contains(orig) {
+                        all_dependency_files.push(orig.clone());
+                    }
+                    if is_native_linkable(orig) && !is_cpython_ext(orig) && !foreign_c_files.contains(orig) {
+                        foreign_c_files.push(orig.clone());
+                    }
+                }
+
+                if (ecosystem == "polyglot" || ecosystem == "unknown")
+                    && !walk.ecosystem.is_empty()
+                    && walk.ecosystem != "polyglot"
+                    && walk.resolution_source != "unresolved"
+                {
+                    for m_imp in &mut module.imports {
+                        if let ImportDirective::Ecosystem {
+                            ecosystem: ref mut imp_eco,
+                            module: ref imp_mod,
+                            ..
+                        } = m_imp
+                        {
+                            if imp_mod == &mod_name && (*imp_eco == "polyglot" || *imp_eco == "unknown") {
+                                *imp_eco = walk.ecosystem.clone();
+                            }
+                        }
+                    }
+                }
+
+                let mut ast_seeds = omni_parser::harvest_module_seed_symbols(module);
+                for ts in &target_symbols {
+                    ast_seeds.insert(ts.clone());
+                }
+
+                let eff_eco = if walk.ecosystem.is_empty() || walk.ecosystem == "polyglot" {
+                    ecosystem.clone()
+                } else {
+                    walk.ecosystem.clone()
+                };
+                let mut forest_walker = omni_parser::SpineForestWalker::new();
+                let ref_tree = forest_walker.walk_ecosystem_import(
+                    &mut driller,
+                    base_dir,
+                    &eff_eco,
+                    &mod_name,
+                    alias.as_deref(),
+                    &ast_seeds,
+                );
+
+                let mod_alias = alias
+                    .clone()
+                    .unwrap_or_else(|| mod_name.rsplit('.').next().unwrap_or(&mod_name).to_string());
+                if !mod_alias.is_empty() && !ref_tree.discovered_exports.is_empty() {
+                    let entry = module_exports.entry(mod_alias).or_default();
+                    for (sym_name, is_cls) in ref_tree.discovered_exports {
+                        if !entry.iter().any(|m| m.name == sym_name) {
+                            entry.push(ReplMember {
+                                name: sym_name.clone(),
+                                kind: if is_cls {
+                                    ReplMemberKind::Class
+                                } else {
+                                    ReplMemberKind::Function
+                                },
+                                type_hint: if is_cls { Some(sym_name) } else { None },
+                            });
+                        }
+                    }
+                    entry.sort_by(|a, b| a.name.cmp(&b.name));
+                }
+                for bc in &ref_tree.frontier_breadcrumbs {
+                    if !drilled_spines.contains(bc) {
+                        drilled_spines.push(bc.clone());
+                    }
+                }
+                for cf in &ref_tree.native_c_files {
+                    if is_native_linkable(cf) && !is_cpython_ext(cf) && !foreign_c_files.contains(cf) {
+                        foreign_c_files.push(cf.clone());
+                    }
+                    if !all_dependency_files.contains(cf) {
+                        all_dependency_files.push(cf.clone());
+                    }
+                }
+                for vf in &ref_tree.visited_files {
+                    if !all_dependency_files.contains(vf) {
+                        all_dependency_files.push(vf.clone());
+                    }
+                }
+                for f in ref_tree.functions {
+                    if !module.functions.iter().any(|existing| existing.name == f.name) {
+                        module.functions.push(f);
+                    }
+                }
+                for s in ref_tree.structs_and_classes {
+                    if !module.structs_and_classes.iter().any(|existing| existing.name == s.name) {
+                        module.structs_and_classes.push(s);
+                    }
+                }
+                for e in ref_tree.enums {
+                    if !module.enums.iter().any(|existing| existing.name == e.name) {
+                        module.enums.push(e);
+                    }
+                }
+                if !ref_tree.module_globals.is_empty() {
+                    let guarded_globs: Vec<omni_parser::Statement> = ref_tree
+                        .module_globals
+                        .iter()
+                        .cloned()
+                        .map(|s| omni_parser::Statement::TryCatch {
+                            try_block: vec![s],
+                            catch_clauses: vec![omni_parser::CatchClause {
+                                exception_type: None,
+                                var_name: None,
+                                body: Vec::new(),
+                            }],
+                            finally_block: None,
+                        })
+                        .collect();
+                    if let Some(dep_init) = module.functions.iter_mut().find(|f| f.name == "__omni_dep_init") {
+                        dep_init.body.extend(guarded_globs);
+                    } else {
+                        module.functions.push(omni_parser::FunctionDef {
+                            name: "__omni_dep_init".to_string(),
+                            is_method: false,
+                            annotations: Vec::new(),
+                            params: Vec::new(),
+                            return_type: None,
+                            body: guarded_globs,
+                            memory_ops: Vec::new(),
+                        });
+                    }
+                    let mut hoisted = ref_tree.module_globals;
+                    hoisted.append(&mut module.top_level_statements);
+                    module.top_level_statements = hoisted;
+                }
+            }
+            ImportDirective::FileAlias { path, .. } => {
+                let full_path = base_dir.join(&path);
+                if full_path.exists() {
+                    if !all_dependency_files.contains(&full_path) {
+                        all_dependency_files.push(full_path.clone());
+                    }
+                    if is_native_linkable(&full_path) && !foreign_c_files.contains(&full_path) {
+                        foreign_c_files.push(full_path.clone());
+                    } else if let Ok(dep_src) = fs::read_to_string(&full_path) {
+                        let dep_mod = parser.parse_module(&full_path.display().to_string(), &dep_src);
+                        for cls in dep_mod.structs_and_classes {
+                            if !module.structs_and_classes.iter().any(|c| c.name == cls.name) {
+                                module.structs_and_classes.push(cls);
+                            }
+                        }
+                        for f in dep_mod.functions {
+                            if f.name != "main" && !module.functions.iter().any(|ef| ef.name == f.name) {
+                                module.functions.push(f);
+                            }
+                        }
+                    }
+                }
+            }
+            ImportDirective::FromDirectory { dir_path, symbols } => {
+                let mut parsed_dir_files: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+                for sym_name in &symbols {
+                    for part in sym_name.split(" as ") {
+                        let pt = part.trim();
+                        if !pt.is_empty() {
+                            foreign_syms.insert(pt.to_string());
+                        }
+                    }
+                    if let Ok(sym) = carver.carve_symbol_from_dir(base_dir, &dir_path, sym_name) {
+                        if parsed_dir_files.insert(sym.source_file.clone()) {
+                            if let Ok(dep_src) = fs::read_to_string(&sym.source_file) {
+                                let dep_mod = parser.parse_module(&sym.source_file.display().to_string(), &dep_src);
+                                for cls in dep_mod.structs_and_classes {
+                                    if !module.structs_and_classes.iter().any(|c| c.name == cls.name) {
+                                        module.structs_and_classes.push(cls);
+                                    }
+                                }
+                                for f in dep_mod.functions {
+                                    if f.name != "main" && !module.functions.iter().any(|ef| ef.name == f.name) {
+                                        module.functions.push(f);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for c_path in foreign_c_files.iter().chain(all_dependency_files.iter()) {
+        let ext = c_path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if matches!(ext.as_str(), "h" | "hpp" | "c" | "cc" | "cpp") {
+            if let Ok(src) = fs::read_to_string(c_path) {
+                let bytes = src.as_bytes();
+                let mut i = 0;
+                while i < bytes.len() {
+                    if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                        let start = i;
+                        i += 1;
+                        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                            i += 1;
+                        }
+                        let tok = &src[start..i];
+                        let mut j = i;
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if j < bytes.len()
+                            && bytes[j] == b'('
+                            && !matches!(tok, "if" | "for" | "while" | "switch" | "return" | "sizeof" | "typeof" | "alignof")
+                        {
+                            foreign_syms.insert(tok.to_string());
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    ReplImportArtifacts {
+        drilled_spines,
+        user_defined_fns,
+        foreign_syms,
+        foreign_c_files,
+        all_dependency_files,
+        module_exports,
+    }
+}
+
+fn run_repl(explicit_oenv: Option<&str>) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    let _sigint_guard = ReplSigintGuard::install();
     let is_tty = stdin_is_tty();
     if is_tty {
         println!("\x1b[1;36m============================================================\x1b[0m");
@@ -2178,7 +3284,7 @@ fn run_repl() -> anyhow::Result<()> {
             " \x1b[1;32mOmniScript Interactive Polyglot REPL\x1b[0m (omnic v{})",
             env!("CARGO_PKG_VERSION")
         );
-        println!(" Multi-line blocks | \x1b[33m↑/↓\x1b[0m History | \x1b[35mLive Syntax Color\x1b[0m | \x1b[36m:help\x1b[0m");
+        println!(" Multi-line blocks | \x1b[33m↑/↓\x1b[0m History | \x1b[36mTab\x1b[0m Complete | \x1b[35mLive Syntax Color\x1b[0m | \x1b[36m:help\x1b[0m");
         println!(" Zero-GC runtime | Live JIT Execution | Alt+Enter / Ctrl+J newline");
         println!("\x1b[1;36m============================================================\x1b[0m");
     } else {
@@ -2191,28 +3297,48 @@ fn run_repl() -> anyhow::Result<()> {
 
     let stdin = io::stdin();
     let mut history = ReplHistory::load();
+    let mut completions = ReplCompletionIndex::default();
     let mut session_stmts: Vec<String> = Vec::new();
     let mut last_stdout = String::new();
+    let mut last_stdout_lines: usize = 0;
     let mut disambig_enabled = false;
     let parser = OmniParser::new();
     let verifier = LlvmVerifier::new()?;
-    let primary = OllamaInferenceEngine::new("omni-coder");
-    let fallback = MockSynthesisEngine::new();
-    let primary_verified = VerifiedSynthesisEngine::new(&primary, &verifier);
-    let composite = FallbackEngine::new(primary_verified, fallback);
-    let codegen = CodeGenerator::new(&composite);
+    let candle_opt = CandleGgufEngine::discover_default_with_device(omni_engine::DevicePreference::Auto);
+    let ollama_fallback = OllamaInferenceEngine::new("omni-coder");
+    let primary_dyn: &dyn omni_engine::InferenceEngine = match candle_opt.as_ref() {
+        Some(cg) => cg,
+        None => &ollama_fallback,
+    };
+    let primary_verified = VerifiedSynthesisEngine::new(primary_dyn, &verifier);
     let runtime_c = omni_runtime::runtime_c_sources();
+    let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let target_platform = TargetPlatform::detect_host();
+    let effective_oenv = explicit_oenv
+        .map(PathBuf::from)
+        .or_else(|| DependencyDriller::discover_oenv(&base_dir));
+    let repl_temp_cache = std::env::temp_dir().join("omnic_repl_cache");
+    let mut consecutive_ctrl_c: u8 = 0;
+    let mut open_inference_mode = false;
 
     loop {
         let ev = if is_tty {
-            repl_read_entry_tty(&history)?
+            repl_read_entry_tty(&history, &completions)?
         } else {
             repl_read_entry_piped(&stdin)?
         };
 
         let raw_entry = match ev {
             ReplReadEvent::Eof => break,
-            ReplReadEvent::Interrupted => continue,
+            ReplReadEvent::Interrupted => {
+                consecutive_ctrl_c = consecutive_ctrl_c.saturating_add(1);
+                if consecutive_ctrl_c >= 2 {
+                    println!("Goodbye!");
+                    break;
+                }
+                println!("(Press Ctrl+C again to exit)");
+                continue;
+            }
             ReplReadEvent::Input(s) => s,
         };
 
@@ -2220,9 +3346,21 @@ fn run_repl() -> anyhow::Result<()> {
         if trimmed.is_empty() {
             continue;
         }
+        consecutive_ctrl_c = 0;
         history.push(trimmed);
 
-        match trimmed {
+        let mut one_shot_open_inference = false;
+        let mut trimmed_effective = trimmed;
+        if let Some(rest) = trimmed.strip_prefix(":infer ").or_else(|| trimmed.strip_prefix(":INFER ")).or_else(|| trimmed.strip_prefix(":ai ")) {
+            let expr = rest.trim();
+            if !expr.is_empty() {
+                one_shot_open_inference = true;
+                trimmed_effective = expr;
+            }
+        }
+
+        let cmd_lower = trimmed_effective.to_ascii_lowercase();
+        match cmd_lower.as_str() {
             ":exit" | ":quit" | "exit()" | "quit()" => {
                 println!("Goodbye!");
                 break;
@@ -2235,8 +3373,21 @@ fn run_repl() -> anyhow::Result<()> {
                 println!("  :clear    - Clear terminal screen");
                 println!("  :reset    - Clear current session memory and variables");
                 println!("  :disambig - Toggle conversational disambiguation on ambiguous idioms");
+                println!("  :infer    - Toggle open AI inference (or `:infer <expr>` for one-shot foreign call)");
                 println!("  :quit     - Exit REPL");
-                println!("Editing keys: ↑/↓ history, ←/→ move, Ctrl+←/→ word jump, Alt+Enter / Ctrl+J newline");
+                println!("Editing keys: Tab complete (obj./Class./mod.), ↑/↓ history, ←/→ move, Ctrl+←/→ word jump, Alt+Enter / Ctrl+J newline");
+                continue;
+            }
+            ":infer" | ":ai" => {
+                open_inference_mode = !open_inference_mode;
+                println!(
+                    "Open AI Inference Mode: {}",
+                    if open_inference_mode {
+                        "ENABLED (Unimported foreign calls routed to live AI synthesis)"
+                    } else {
+                        "DISABLED (Strict import-checked mode)"
+                    }
+                );
                 continue;
             }
             ":clear" => {
@@ -2269,6 +3420,8 @@ fn run_repl() -> anyhow::Result<()> {
             ":reset" => {
                 session_stmts.clear();
                 last_stdout.clear();
+                last_stdout_lines = 0;
+                completions.clear();
                 println!("Session cleared.");
                 continue;
             }
@@ -2287,19 +3440,48 @@ fn run_repl() -> anyhow::Result<()> {
             }
             ":ir" => {
                 let candidate_src = build_repl_source(&session_stmts);
-                let module = parser.parse_module("repl_session", &candidate_src);
+                let mut module = parser.parse_module("repl_session", &candidate_src);
+                let mut imp_art = ingest_repl_imports(
+                    &parser,
+                    &mut module,
+                    &candidate_src,
+                    &base_dir,
+                    &target_platform,
+                    effective_oenv.as_ref(),
+                );
+                let codegen = CodeGenerator::new(&primary_verified)
+                    .with_target_triple(target_platform.llvm_triple.clone())
+                    .with_platform_slug(target_platform.slug.clone())
+                    .with_drilled_spines(imp_art.drilled_spines)
+                    .with_user_functions(imp_art.user_defined_fns)
+                    .with_foreign_symbols(imp_art.foreign_syms);
                 match codegen.generate_module_ir(&module, 0.0) {
-                    Ok(ir) => println!("\n--- Synthesized LLVM IR ---\n{}\n---------------------------", ir),
+                    Ok(mut ir) => {
+                        if !imp_art.foreign_c_files.is_empty() || !imp_art.all_dependency_files.is_empty() {
+                            let _ = omni_preamble::ingest_and_splice_c_dependencies(
+                                &mut ir,
+                                &mut imp_art.foreign_c_files,
+                                &imp_art.all_dependency_files,
+                                &target_platform,
+                                &repl_temp_cache,
+                            );
+                        }
+                        println!("\n--- Synthesized LLVM IR ---\n{}\n---------------------------", ir);
+                    }
                     Err(e) => eprintln!("Error generating IR: {}", e),
                 }
+                continue;
+            }
+            cmd if cmd.starts_with(':') => {
+                eprintln!("Unknown REPL command '{}' (type :help for available commands)", trimmed);
                 continue;
             }
             _ => {}
         }
 
-        let mut processed_line = trimmed.to_string();
-        if (disambig_enabled || trimmed.ends_with('?')) && trimmed.contains(":=") && !trimmed.contains('\n') {
-            let clean = trimmed.trim_end_matches('?').trim();
+        let mut processed_line = trimmed_effective.to_string();
+        if (disambig_enabled || trimmed_effective.ends_with('?')) && trimmed_effective.contains(":=") && !trimmed_effective.contains('\n') {
+            let clean = trimmed_effective.trim_end_matches('?').trim();
             println!("\n[CONVERSATIONAL DISAMBIGUATION] Operator ':=' detected in: `{}`", clean);
             println!("  [1] Go-style Scoped Variable Declaration (alloca & initialize local register)");
             println!("  [2] Python-style Walrus Expression (assign & evaluate scalar in expression)");
@@ -2330,22 +3512,115 @@ fn run_repl() -> anyhow::Result<()> {
         let is_multiline = processed_line.contains('\n');
         let is_top_level = is_repl_top_level_decl(&processed_line);
 
-        // If single-line expression without print/assignment/control-flow/top-level decl, wrap in print(...)
-        let stmt_to_add = if !is_multiline
+        // Fail fast on bare undefined identifiers (e.g. accidental shell commands like `ls`)
+        // instead of escalating `print(ls)` to the LLM synthesis engine, and pretty-print
+        // bare function/class/module references instead of dereferencing `.text` code pointers.
+        if !is_multiline
+            && !is_top_level
+            && is_valid_repl_ident(&processed_line)
+            && !matches!(
+                processed_line.as_str(),
+                "True" | "False" | "None" | "true" | "false" | "null" | "nil"
+            )
+        {
+            let is_var = completions.var_types.contains_key(&processed_line)
+                || session_stmts
+                    .iter()
+                    .any(|s| extract_repl_assign_lhs(s) == Some(processed_line.as_str()));
+            if !is_var {
+                if completions.modules.contains_key(&processed_line) {
+                    println!("<module '{}'>", processed_line);
+                    continue;
+                }
+                if completions.classes.contains_key(&processed_line) {
+                    println!("<class '{}'>", processed_line);
+                    continue;
+                }
+                if completions
+                    .top_level
+                    .iter()
+                    .any(|m| m.name == processed_line && matches!(m.kind, ReplMemberKind::Function | ReplMemberKind::Method))
+                {
+                    println!("<function {}>", processed_line);
+                    continue;
+                }
+                let known_top = completions
+                    .top_level
+                    .iter()
+                    .any(|m| m.name == processed_line);
+                if !known_top {
+                    eprintln!("[REPL Error] NameError: name '{}' is not defined", processed_line);
+                    continue;
+                }
+            }
+        }
+
+        let is_mutating_method = processed_line.contains(".append(")
+            || processed_line.contains(".extend(")
+            || processed_line.contains(".push(")
+            || processed_line.contains(".pop(")
+            || processed_line.contains(".clear(")
+            || processed_line.contains(".sort(")
+            || processed_line.contains(".reverse(")
+            || processed_line.contains(".insert(")
+            || processed_line.contains(".remove(")
+            || processed_line.contains(".update(")
+            || processed_line.contains(".setdefault(")
+            || processed_line.contains(".send(");
+
+        // Single-line evaluation expressions (e.g. `foo.status_code`, `test()`, `time.sleep(3)`, `1 + 2`)
+        // execute once for this turn and are NOT retained in `session_stmts` so subsequent turns
+        // do not re-run prior calls/sleeps/HTTP requests cumulatively.
+        let is_single_expr_eval = !is_multiline
             && !is_top_level
             && !processed_line.starts_with("print(")
             && !processed_line.contains('=')
             && !processed_line.contains("<-")
-            && !processed_line.contains(".append(")
-            && !processed_line.contains(".push(")
-            && !processed_line.contains(".send(")
+            && !is_mutating_method
             && !processed_line.starts_with("go ")
             && !processed_line.starts_with("for ")
             && !processed_line.starts_with("while ")
             && !processed_line.starts_with("if ")
             && !processed_line.starts_with("with ")
-            && !processed_line.starts_with("return ")
-        {
+            && !processed_line.starts_with("return ");
+
+        let is_print_call = !is_multiline && {
+            let probe_src = format!("def main():\n    {}\n", processed_line);
+            let probe_mod = parser.parse_module("_repl_probe", &probe_src);
+            probe_mod
+                .functions
+                .first()
+                .map(|f| f.body.len() == 1 && matches!(f.body[0], omni_parser::Statement::Print { .. }))
+                .unwrap_or(false)
+        };
+
+        let is_ephemeral_eval = is_single_expr_eval
+            || is_print_call
+            || processed_line.starts_with("go ");
+
+        let is_void_user_call = is_single_expr_eval
+            && processed_line.ends_with(')')
+            && processed_line.find('(').map(|open| {
+                let callee = processed_line[..open].trim();
+                is_valid_repl_ident(callee)
+                    && session_stmts.iter().any(|s| {
+                        let first = s.lines().next().unwrap_or("").trim();
+                        let matches_def = first
+                            .strip_prefix("def ")
+                            .or_else(|| first.strip_prefix("fn "))
+                            .or_else(|| first.strip_prefix("func "))
+                            .and_then(|rest| rest.split('(').next())
+                            .map(|n| n.trim() == callee)
+                            .unwrap_or(false);
+                        matches_def
+                            && !s.lines().skip(1).any(|l| {
+                                let lt = l.trim();
+                                lt.starts_with("return ") && lt != "return None"
+                            })
+                    })
+            }).unwrap_or(false);
+
+        let stmt_to_add = if is_single_expr_eval && !is_void_user_call && !is_print_call {
             format!("print({})", processed_line)
         } else {
             processed_line
@@ -2355,11 +3630,42 @@ fn run_repl() -> anyhow::Result<()> {
         trial_stmts.push(stmt_to_add.clone());
 
         let candidate_src = build_repl_source(&trial_stmts);
-        let module = parser.parse_module("repl_session", &candidate_src);
+        let mut module = parser.parse_module("repl_session", &candidate_src);
+        let mut imp_art = ingest_repl_imports(
+            &parser,
+            &mut module,
+            &candidate_src,
+            &base_dir,
+            &target_platform,
+            effective_oenv.as_ref(),
+        );
+        let codegen = CodeGenerator::new(&primary_verified)
+            .with_target_triple(target_platform.llvm_triple.clone())
+            .with_platform_slug(target_platform.slug.clone())
+            .with_drilled_spines(imp_art.drilled_spines)
+            .with_user_functions(imp_art.user_defined_fns)
+            .with_foreign_symbols(imp_art.foreign_syms)
+            .with_open_inference(open_inference_mode || one_shot_open_inference);
 
+        omni_engine::clear_inference_cancel();
         match codegen.generate_module_ir(&module, 0.0) {
-            Ok(ir) => {
-                match verifier.run_jit_captured(&ir, 0, &runtime_c, &[]) {
+            Ok(mut ir) => {
+                if !imp_art.foreign_c_files.is_empty() || !imp_art.all_dependency_files.is_empty() {
+                    let _ = omni_preamble::ingest_and_splice_c_dependencies(
+                        &mut ir,
+                        &mut imp_art.foreign_c_files,
+                        &imp_art.all_dependency_files,
+                        &target_platform,
+                        &repl_temp_cache,
+                    );
+                }
+                let mut all_c_files = runtime_c.clone();
+                for f in &imp_art.foreign_c_files {
+                    if !all_c_files.contains(f) {
+                        all_c_files.push(f.clone());
+                    }
+                }
+                match verifier.run_jit_captured(&ir, 0, &all_c_files, &[]) {
                     Ok((status, stdout, stderr)) => {
                         if !status.success() {
                             eprintln!("Execution failed with status: {}", status);
@@ -2367,14 +3673,31 @@ fn run_repl() -> anyhow::Result<()> {
                                 eprintln!("{}", stderr.trim());
                             }
                         } else {
-                            if !last_stdout.is_empty() && stdout.starts_with(&last_stdout) {
-                                print!("{}", &stdout[last_stdout.len()..]);
-                            } else if !stdout.is_empty() {
-                                print!("{}", stdout);
+                            let emitted: String = if !last_stdout.is_empty() && stdout.starts_with(&last_stdout) {
+                                stdout[last_stdout.len()..].to_string()
+                            } else if last_stdout_lines > 0 {
+                                let lines: Vec<&str> = stdout.split_inclusive('\n').collect();
+                                if lines.len() > last_stdout_lines {
+                                    lines[last_stdout_lines..].concat()
+                                } else {
+                                    String::new()
+                                }
+                            } else {
+                                stdout.clone()
+                            };
+                            if !emitted.is_empty() {
+                                print!("{}", emitted);
+                                if is_tty && !emitted.ends_with('\n') {
+                                    println!();
+                                }
                             }
                             let _ = io::stdout().flush();
-                            last_stdout = stdout;
-                            session_stmts.push(stmt_to_add);
+                            if !is_ephemeral_eval {
+                                last_stdout_lines = stdout.split_inclusive('\n').count();
+                                last_stdout = stdout;
+                                session_stmts.push(stmt_to_add);
+                                completions.update_from_session(&module, &ir, &session_stmts, &imp_art.module_exports);
+                            }
                         }
                     }
                     Err(e) => {
@@ -2383,7 +3706,18 @@ fn run_repl() -> anyhow::Result<()> {
                 }
             }
             Err(e) => {
-                eprintln!("[Codegen Error] {}", e);
+                if omni_engine::is_inference_cancelled() {
+                    let sigs = omni_engine::inference_cancel_count();
+                    omni_engine::clear_inference_cancel();
+                    eprintln!("\n^C Inference cancelled.");
+                    if sigs >= 2 {
+                        println!("Goodbye!");
+                        break;
+                    }
+                    consecutive_ctrl_c = 1;
+                } else {
+                    eprintln!("[Codegen Error] {}", e);
+                }
             }
         }
     }
@@ -2408,8 +3742,61 @@ fn is_repl_top_level_decl(stmt: &str) -> bool {
         || t.starts_with("class ")
 }
 
+fn is_valid_repl_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn extract_repl_assign_lhs(stmt: &str) -> Option<&str> {
+    let first_line = stmt.lines().next()?.trim();
+    if first_line.is_empty() || is_repl_top_level_decl(first_line) {
+        return None;
+    }
+    let stripped = first_line
+        .strip_prefix("let mut ")
+        .or_else(|| first_line.strip_prefix("let "))
+        .or_else(|| first_line.strip_prefix("var "))
+        .or_else(|| first_line.strip_prefix("const "))
+        .unwrap_or(first_line)
+        .trim_start();
+    let eq_pos = stripped.find('=')?;
+    // Reject `==`, `!=`, `<=`, `>=`, `+=`, `-=`, `*=`, `/=`, etc. (allow `:=`)
+    let bytes = stripped.as_bytes();
+    if bytes.get(eq_pos + 1) == Some(&b'=') {
+        return None;
+    }
+    let lhs_raw = if eq_pos > 0 && bytes[eq_pos - 1] == b':' {
+        &stripped[..eq_pos - 1]
+    } else if eq_pos > 0 && matches!(bytes[eq_pos - 1], b'!' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^') {
+        return None;
+    } else {
+        &stripped[..eq_pos]
+    };
+    let lhs = lhs_raw.split(':').next()?.trim();
+    if is_valid_repl_ident(lhs)
+        && !matches!(
+            lhs,
+            "if" | "elif" | "else" | "for" | "while" | "def" | "fn" | "func" | "class" | "struct"
+                | "return" | "import" | "from" | "using" | "try" | "except" | "with" | "pass"
+                | "break" | "continue" | "raise" | "del" | "global" | "nonlocal" | "assert"
+        )
+    {
+        Some(lhs)
+    } else {
+        None
+    }
+}
+
 fn build_repl_source(stmts: &[String]) -> String {
     let mut imports = String::new();
+    let mut glob_decls = String::new();
+    let mut seen_globs: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut top_decls = String::new();
     let mut body_stmts = String::new();
 
@@ -2421,6 +3808,11 @@ fn build_repl_source(stmts: &[String]) -> String {
             top_decls.push_str(s);
             top_decls.push_str("\n\n");
         } else {
+            if let Some(lhs) = extract_repl_assign_lhs(s) {
+                if seen_globs.insert(lhs.to_string()) {
+                    glob_decls.push_str(&format!("{} = None\n", lhs));
+                }
+            }
             for line in s.lines() {
                 if line.trim().is_empty() {
                     body_stmts.push('\n');
@@ -2440,6 +3832,10 @@ fn build_repl_source(stmts: &[String]) -> String {
     }
     if !top_decls.is_empty() {
         out.push_str(&top_decls);
+    }
+    if !glob_decls.is_empty() {
+        out.push_str(&glob_decls);
+        out.push('\n');
     }
     out.push_str("def main():\n");
     if body_stmts.is_empty() {

@@ -1,0 +1,924 @@
+// Self-Hosted Bare-Metal Thompson-PikeVM Regex Engine for OmniScript
+// Flat-buffer design: zero nested slices, zero libc regex.h, zero PCRE2.
+// Works identically on x86_64/aarch64 desktop and bare-metal RP2040/RP2350.
+//
+// Opcodes (3 i64 words per instruction: [op, arg1, arg2]):
+//   1 = CHAR(byte, 0)
+//   2 = ANY(0, 0)
+//   3 = CLASS(cls_offset, 0)    // cls_data[offset] = pair_count, followed by lo/hi pairs
+//   4 = NCLASS(cls_offset, 0)
+//   5 = BOL(0, 0)
+//   6 = EOL(0, 0)
+//   7 = JMP(target_pc, 0)
+//   8 = SPLIT(pc1, pc2)
+//   9 = SAVE(slot_idx, 0)
+//  10 = MATCH(0, 0)
+//  11 = WORD_BOUND(is_negated, 0)
+//
+// Compiled Regex Layout (single flat OmniSlice*):
+//   re_obj[0] = code_words (3 * n_insts)
+//   re_obj[1] = ngroups
+//   re_obj[2] = flags (2=IGNORECASE, 8=MULTILINE, 16=DOTALL)
+//   re_obj[3 .. 3 + code_words] = bytecode instructions
+//   re_obj[3 + code_words ..]   = flat char-class range table
+//
+// Match Object Layout (single flat OmniSlice*):
+//   m[0] = text_ptr (as i64)
+//   m[1] = ngroups
+//   m[2 + 2*g], m[2 + 2*g + 1] = start, end byte offsets (-1 if unmatched)
+
+fn re_byte_at(s: str, idx: int) -> int {
+    return ord(s[idx]);
+}
+
+fn re_to_lower(c: int) -> int {
+    if c >= 65 && c <= 90 {
+        return c + 32;
+    }
+    return c;
+}
+
+fn re_is_word(c: int) -> int {
+    if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 {
+        return 1;
+    }
+    return 0;
+}
+
+fn re_hex_val(c: int) -> int {
+    if c >= 48 && c <= 57 {
+        return c - 48;
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55;
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87;
+    }
+    return -1;
+}
+
+fn re_emit(code: list, op: int, a1: int, a2: int) -> int {
+    let pc = len(code) / 3;
+    code.append(op);
+    code.append(a1);
+    code.append(a2);
+    return pc;
+}
+
+fn re_patch_a1(code: list, pc: int, a1: int) -> int {
+    code[pc * 3 + 1] = a1;
+    return 0;
+}
+
+fn re_patch_a2(code: list, pc: int, a2: int) -> int {
+    code[pc * 3 + 2] = a2;
+    return 0;
+}
+
+fn re_add_range(cls_data: list, count_idx: int, lo: int, hi: int) -> int {
+    cls_data.append(lo);
+    cls_data.append(hi);
+    cls_data[count_idx] = cls_data[count_idx] + 1;
+    return 0;
+}
+
+fn re_add_escape_class(cls_data: list, count_idx: int, esc: int) -> int {
+    if esc == 100 {
+        re_add_range(cls_data, count_idx, 48, 57);
+        return 1;
+    }
+    if esc == 119 {
+        re_add_range(cls_data, count_idx, 48, 57);
+        re_add_range(cls_data, count_idx, 65, 90);
+        re_add_range(cls_data, count_idx, 97, 122);
+        re_add_range(cls_data, count_idx, 95, 95);
+        return 1;
+    }
+    if esc == 115 {
+        re_add_range(cls_data, count_idx, 32, 32);
+        re_add_range(cls_data, count_idx, 9, 13);
+        return 1;
+    }
+    return 0;
+}
+
+fn re_unescape_byte(pat: str, plen: int, state: list) -> int {
+    let p = state[0];
+    if p >= plen {
+        return 92;
+    }
+    let c = re_byte_at(pat, p);
+    state[0] = p + 1;
+    if c == 110 {
+        return 10;
+    }
+    if c == 114 {
+        return 13;
+    }
+    if c == 116 {
+        return 9;
+    }
+    if c == 102 {
+        return 12;
+    }
+    if c == 118 {
+        return 11;
+    }
+    if c == 120 && p + 2 < plen {
+        let h1 = re_hex_val(re_byte_at(pat, p + 1));
+        let h2 = re_hex_val(re_byte_at(pat, p + 2));
+        if h1 >= 0 && h2 >= 0 {
+            state[0] = p + 3;
+            return h1 * 16 + h2;
+        }
+    }
+    return c;
+}
+
+fn re_parse_char_class(pat: str, plen: int, state: list, cls_data: list, code: list) -> int {
+    let c_off = len(cls_data);
+    cls_data.append(0);
+    let negated = 0;
+    if state[0] < plen && re_byte_at(pat, state[0]) == 94 {
+        negated = 1;
+        state[0] = state[0] + 1;
+    }
+    let first = 1;
+    while state[0] < plen {
+        let c = re_byte_at(pat, state[0]);
+        if c == 93 && first == 0 {
+            state[0] = state[0] + 1;
+            break;
+        }
+        first = 0;
+        let lo = 0;
+        let was_shorthand = 0;
+        if c == 92 {
+            state[0] = state[0] + 1;
+            if state[0] < plen {
+                let nc = re_byte_at(pat, state[0]);
+                if nc == 100 || nc == 119 || nc == 115 {
+                    state[0] = state[0] + 1;
+                    re_add_escape_class(cls_data, c_off, nc);
+                    was_shorthand = 1;
+                } else {
+                    lo = re_unescape_byte(pat, plen, state);
+                }
+            } else {
+                lo = 92;
+            }
+        } else {
+            lo = c;
+            state[0] = state[0] + 1;
+        }
+        if was_shorthand == 0 {
+            if state[0] + 1 < plen && re_byte_at(pat, state[0]) == 45 && re_byte_at(pat, state[0] + 1) != 93 {
+                state[0] = state[0] + 1;
+                let hi = 0;
+                if re_byte_at(pat, state[0]) == 92 {
+                    state[0] = state[0] + 1;
+                    hi = re_unescape_byte(pat, plen, state);
+                } else {
+                    hi = re_byte_at(pat, state[0]);
+                    state[0] = state[0] + 1;
+                }
+                re_add_range(cls_data, c_off, lo, hi);
+            } else {
+                re_add_range(cls_data, c_off, lo, lo);
+            }
+        }
+    }
+    if negated == 1 {
+        re_emit(code, 4, c_off, 0);
+    } else {
+        re_emit(code, 3, c_off, 0);
+    }
+    return 0;
+}
+
+fn re_parse_atom(pat: str, plen: int, state: list, cls_data: list, code: list) -> int {
+    if state[0] >= plen {
+        return 0;
+    }
+    let c = re_byte_at(pat, state[0]);
+    if c == 40 {
+        state[0] = state[0] + 1;
+        let is_cap = 1;
+        if state[0] < plen && re_byte_at(pat, state[0]) == 63 {
+            state[0] = state[0] + 1;
+            if state[0] < plen {
+                let q = re_byte_at(pat, state[0]);
+                let handled_q = 0;
+                if q == 58 {
+                    is_cap = 0;
+                    state[0] = state[0] + 1;
+                    handled_q = 1;
+                }
+                if handled_q == 0 && q == 80 && state[0] + 1 < plen && re_byte_at(pat, state[0] + 1) == 60 {
+                    state[0] = state[0] + 2;
+                    while state[0] < plen && re_byte_at(pat, state[0]) != 62 {
+                        state[0] = state[0] + 1;
+                    }
+                    if state[0] < plen {
+                        state[0] = state[0] + 1;
+                    }
+                    handled_q = 1;
+                }
+                if handled_q == 0 {
+                    is_cap = 0;
+                    while state[0] < plen {
+                        let fc = re_byte_at(pat, state[0]);
+                        if fc == 105 {
+                            state[2] = state[2] | 2;
+                        }
+                        if fc == 109 {
+                            state[2] = state[2] | 8;
+                        }
+                        if fc == 115 {
+                            state[2] = state[2] | 16;
+                        }
+                        if fc == 58 {
+                            state[0] = state[0] + 1;
+                            break;
+                        }
+                        if fc == 41 {
+                            state[0] = state[0] + 1;
+                            return 1;
+                        }
+                        state[0] = state[0] + 1;
+                    }
+                }
+            }
+        }
+        let g = 0;
+        if is_cap == 1 {
+            g = state[1];
+            state[1] = g + 1;
+            re_emit(code, 9, g * 2, 0);
+        }
+        re_parse_alt(pat, plen, state, cls_data, code);
+        if state[0] < plen && re_byte_at(pat, state[0]) == 41 {
+            state[0] = state[0] + 1;
+        }
+        if is_cap == 1 {
+            re_emit(code, 9, g * 2 + 1, 0);
+        }
+        return 1;
+    }
+    if c == 91 {
+        state[0] = state[0] + 1;
+        re_parse_char_class(pat, plen, state, cls_data, code);
+        return 1;
+    }
+    if c == 94 {
+        state[0] = state[0] + 1;
+        re_emit(code, 5, 0, 0);
+        return 1;
+    }
+    if c == 36 {
+        state[0] = state[0] + 1;
+        re_emit(code, 6, 0, 0);
+        return 1;
+    }
+    if c == 46 {
+        state[0] = state[0] + 1;
+        re_emit(code, 2, 0, 0);
+        return 1;
+    }
+    if c == 92 {
+        state[0] = state[0] + 1;
+        if state[0] >= plen {
+            re_emit(code, 1, 92, 0);
+            return 1;
+        }
+        let nc = re_byte_at(pat, state[0]);
+        if nc == 100 || nc == 119 || nc == 115 {
+            state[0] = state[0] + 1;
+            let c_off = len(cls_data);
+            cls_data.append(0);
+            re_add_escape_class(cls_data, c_off, nc);
+            re_emit(code, 3, c_off, 0);
+            return 1;
+        }
+        if nc == 68 || nc == 87 || nc == 83 {
+            state[0] = state[0] + 1;
+            let c_off = len(cls_data);
+            cls_data.append(0);
+            re_add_escape_class(cls_data, c_off, nc + 32);
+            re_emit(code, 4, c_off, 0);
+            return 1;
+        }
+        if nc == 98 {
+            state[0] = state[0] + 1;
+            re_emit(code, 11, 0, 0);
+            return 1;
+        }
+        if nc == 66 {
+            state[0] = state[0] + 1;
+            re_emit(code, 11, 1, 0);
+            return 1;
+        }
+        let b = re_unescape_byte(pat, plen, state);
+        re_emit(code, 1, b, 0);
+        return 1;
+    }
+    state[0] = state[0] + 1;
+    re_emit(code, 1, c, 0);
+    return 1;
+}
+
+fn re_parse_uint(pat: str, plen: int, state: list) -> int {
+    let val = 0;
+    let any = 0;
+    while state[0] < plen {
+        let c = re_byte_at(pat, state[0]);
+        if c >= 48 && c <= 57 {
+            val = val * 10 + (c - 48);
+            state[0] = state[0] + 1;
+            any = 1;
+        } else {
+            break;
+        }
+    }
+    if any == 0 {
+        return -1;
+    }
+    return val;
+}
+
+fn re_shift_code_from(code: list, start_pc: int) -> int {
+    let n_words = len(code);
+    let start_w = start_pc * 3;
+    code.append(0);
+    code.append(0);
+    code.append(0);
+    let wi = n_words - 1;
+    while wi >= start_w {
+        code[wi + 3] = code[wi];
+        wi = wi - 1;
+    }
+    let end_pc = len(code) / 3;
+    let adj_pc = start_pc + 1;
+    while adj_pc < end_pc {
+        let op = code[adj_pc * 3];
+        if op == 7 {
+            if code[adj_pc * 3 + 1] >= start_pc {
+                code[adj_pc * 3 + 1] = code[adj_pc * 3 + 1] + 1;
+            }
+        }
+        if op == 8 {
+            if code[adj_pc * 3 + 1] >= start_pc {
+                code[adj_pc * 3 + 1] = code[adj_pc * 3 + 1] + 1;
+            }
+            if code[adj_pc * 3 + 2] >= start_pc {
+                code[adj_pc * 3 + 2] = code[adj_pc * 3 + 2] + 1;
+            }
+        }
+        adj_pc = adj_pc + 1;
+    }
+    return 0;
+}
+
+fn re_parse_repeat(pat: str, plen: int, state: list, cls_data: list, code: list) -> int {
+    let atom_src_start = state[0];
+    let saved_group_cnt = state[1];
+    let pc_before = len(code) / 3;
+    let ok = re_parse_atom(pat, plen, state, cls_data, code);
+    if ok == 0 {
+        return 0;
+    }
+    let atom_src_end = state[0];
+    if state[0] >= plen {
+        return 1;
+    }
+    let q = re_byte_at(pat, state[0]);
+    if q == 42 || q == 43 || q == 63 {
+        state[0] = state[0] + 1;
+        let lazy = 0;
+        if state[0] < plen && re_byte_at(pat, state[0]) == 63 {
+            lazy = 1;
+            state[0] = state[0] + 1;
+        }
+        if q == 43 {
+            let sp = re_emit(code, 8, 0, 0);
+            let after = len(code) / 3;
+            if lazy == 1 {
+                re_patch_a1(code, sp, after);
+                re_patch_a2(code, sp, pc_before);
+            } else {
+                re_patch_a1(code, sp, pc_before);
+                re_patch_a2(code, sp, after);
+            }
+            return 1;
+        }
+        re_shift_code_from(code, pc_before);
+        let body_start_w = pc_before * 3;
+        if q == 42 {
+            re_emit(code, 7, pc_before, 0);
+        }
+        let after = len(code) / 3;
+        code[body_start_w] = 8;
+        if lazy == 1 {
+            code[body_start_w + 1] = after;
+            code[body_start_w + 2] = pc_before + 1;
+        } else {
+            code[body_start_w + 1] = pc_before + 1;
+            code[body_start_w + 2] = after;
+        }
+        return 1;
+    }
+    if q == 123 {
+        let save_pos = state[0];
+        state[0] = state[0] + 1;
+        let min_r = re_parse_uint(pat, plen, state);
+        if min_r >= 0 && state[0] < plen {
+            let max_r = min_r;
+            if re_byte_at(pat, state[0]) == 44 {
+                state[0] = state[0] + 1;
+                if state[0] < plen && re_byte_at(pat, state[0]) == 125 {
+                    max_r = -1;
+                } else {
+                    max_r = re_parse_uint(pat, plen, state);
+                }
+            }
+            if state[0] < plen && re_byte_at(pat, state[0]) == 125 {
+                state[0] = state[0] + 1;
+                let lazy = 0;
+                if state[0] < plen && re_byte_at(pat, state[0]) == 63 {
+                    lazy = 1;
+                    state[0] = state[0] + 1;
+                }
+                let after_q_pos = state[0];
+                if min_r == 0 {
+                    while len(code) > pc_before * 3 {
+                        code.pop();
+                    }
+                    state[1] = saved_group_cnt;
+                } else {
+                    let k = 1;
+                    while k < min_r {
+                        state[0] = atom_src_start;
+                        re_parse_atom(pat, atom_src_end, state, cls_data, code);
+                        k = k + 1;
+                    }
+                }
+                if max_r < 0 {
+                    let loop_sp = re_emit(code, 8, 0, 0);
+                    let body_pc = len(code) / 3;
+                    state[0] = atom_src_start;
+                    re_parse_atom(pat, atom_src_end, state, cls_data, code);
+                    re_emit(code, 7, loop_sp, 0);
+                    let after_pc = len(code) / 3;
+                    if lazy == 1 {
+                        re_patch_a1(code, loop_sp, after_pc);
+                        re_patch_a2(code, loop_sp, body_pc);
+                    } else {
+                        re_patch_a1(code, loop_sp, body_pc);
+                        re_patch_a2(code, loop_sp, after_pc);
+                    }
+                } else {
+                    let opt_cnt = max_r - min_r;
+                    let opt_splits = [];
+                    let oi = 0;
+                    while oi < opt_cnt {
+                        let sp = re_emit(code, 8, 0, 0);
+                        let body_pc = len(code) / 3;
+                        opt_splits.append(sp);
+                        opt_splits.append(body_pc);
+                        state[0] = atom_src_start;
+                        re_parse_atom(pat, atom_src_end, state, cls_data, code);
+                        oi = oi + 1;
+                    }
+                    let end_pc = len(code) / 3;
+                    let pi = 0;
+                    while pi < len(opt_splits) {
+                        let sp = opt_splits[pi];
+                        let bpc = opt_splits[pi + 1];
+                        if lazy == 1 {
+                            re_patch_a1(code, sp, end_pc);
+                            re_patch_a2(code, sp, bpc);
+                        } else {
+                            re_patch_a1(code, sp, bpc);
+                            re_patch_a2(code, sp, end_pc);
+                        }
+                        pi = pi + 2;
+                    }
+                }
+                state[0] = after_q_pos;
+                return 1;
+            }
+        }
+        state[0] = save_pos;
+    }
+    return 1;
+}
+
+fn re_parse_concat(pat: str, plen: int, state: list, cls_data: list, code: list) -> int {
+    while state[0] < plen {
+        let c = re_byte_at(pat, state[0]);
+        if c == 124 || c == 41 {
+            break;
+        }
+        let ok = re_parse_repeat(pat, plen, state, cls_data, code);
+        if ok == 0 {
+            break;
+        }
+    }
+    return 0;
+}
+
+fn re_parse_alt(pat: str, plen: int, state: list, cls_data: list, code: list) -> int {
+    let start_pc = len(code) / 3;
+    re_parse_concat(pat, plen, state, cls_data, code);
+    if state[0] >= plen || re_byte_at(pat, state[0]) != 124 {
+        return 0;
+    }
+    let branch_jmps = [];
+    let first_end_jmp = re_emit(code, 7, 0, 0);
+    re_shift_code_from(code, start_pc);
+    branch_jmps.append(first_end_jmp + 1);
+    code[start_pc * 3] = 8;
+    code[start_pc * 3 + 1] = start_pc + 1;
+    let cur_split_pc = start_pc;
+
+    while state[0] < plen && re_byte_at(pat, state[0]) == 124 {
+        state[0] = state[0] + 1;
+        let next_pc = len(code) / 3;
+        re_patch_a2(code, cur_split_pc, next_pc);
+        let b_start = len(code) / 3;
+        re_parse_concat(pat, plen, state, cls_data, code);
+        if state[0] < plen && re_byte_at(pat, state[0]) == 124 {
+            let j_end = re_emit(code, 7, 0, 0);
+            re_shift_code_from(code, b_start);
+            code[b_start * 3] = 8;
+            code[b_start * 3 + 1] = b_start + 1;
+            branch_jmps.append(j_end + 1);
+            cur_split_pc = b_start;
+        }
+    }
+    let merge_pc = len(code) / 3;
+    let ji = 0;
+    while ji < len(branch_jmps) {
+        re_patch_a1(code, branch_jmps[ji], merge_pc);
+        ji = ji + 1;
+    }
+    return 0;
+}
+
+fn __omni_regex_compile(pattern: str, flags: int) -> list {
+    let code = [];
+    let cls_data = [];
+    let plen = len(pattern);
+    let state = [0, 1, flags];
+    re_emit(code, 9, 0, 0);
+    re_parse_alt(pattern, plen, state, cls_data, code);
+    re_emit(code, 9, 1, 0);
+    re_emit(code, 10, 0, 0);
+
+    let out = [];
+    let cw = len(code);
+    out.append(cw);
+    out.append(state[1]);
+    out.append(state[2]);
+    let ci = 0;
+    while ci < cw {
+        out.append(code[ci]);
+        ci = ci + 1;
+    }
+    let clen = len(cls_data);
+    let ki = 0;
+    while ki < clen {
+        out.append(cls_data[ki]);
+        ki = ki + 1;
+    }
+    return out;
+}
+
+fn re_match_class(re_obj: list, cls_base: int, c_off: int, ch: int, icase: int) -> int {
+    let base = cls_base + c_off;
+    let cnt = re_obj[base];
+    let i = 0;
+    while i < cnt {
+        let lo = re_obj[base + 1 + i * 2];
+        let hi = re_obj[base + 2 + i * 2];
+        if ch >= lo && ch <= hi {
+            return 1;
+        }
+        if icase != 0 {
+            let lc = re_to_lower(ch);
+            let llo = re_to_lower(lo);
+            let lhi = re_to_lower(hi);
+            if lc >= llo && lc <= lhi {
+                return 1;
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn re_add_thread(
+    re_obj: list,
+    text: str,
+    tlen: int,
+    sp: int,
+    flags: int,
+    nslots: int,
+    pc: int,
+    src_slots: list,
+    src_off: int,
+    tlist_pc: list,
+    tlist_slots: list,
+    visited: list,
+    gen: int
+) -> int {
+    if visited[pc] == gen {
+        return 0;
+    }
+    visited[pc] = gen;
+    let op = re_obj[3 + pc * 3];
+    let a1 = re_obj[3 + pc * 3 + 1];
+    let a2 = re_obj[3 + pc * 3 + 2];
+    if op == 7 {
+        return re_add_thread(re_obj, text, tlen, sp, flags, nslots, a1, src_slots, src_off, tlist_pc, tlist_slots, visited, gen);
+    }
+    if op == 8 {
+        re_add_thread(re_obj, text, tlen, sp, flags, nslots, a1, src_slots, src_off, tlist_pc, tlist_slots, visited, gen);
+        return re_add_thread(re_obj, text, tlen, sp, flags, nslots, a2, src_slots, src_off, tlist_pc, tlist_slots, visited, gen);
+    }
+    if op == 9 {
+        let tmp = [];
+        let si = 0;
+        while si < nslots {
+            tmp.append(src_slots[src_off + si]);
+            si = si + 1;
+        }
+        if a1 < nslots {
+            tmp[a1] = sp;
+        }
+        return re_add_thread(re_obj, text, tlen, sp, flags, nslots, pc + 1, tmp, 0, tlist_pc, tlist_slots, visited, gen);
+    }
+    if op == 5 {
+        let ok = 0;
+        if sp == 0 {
+            ok = 1;
+        }
+        if ok == 0 && (flags & 8) != 0 && re_byte_at(text, sp - 1) == 10 {
+            ok = 1;
+        }
+        if ok == 1 {
+            return re_add_thread(re_obj, text, tlen, sp, flags, nslots, pc + 1, src_slots, src_off, tlist_pc, tlist_slots, visited, gen);
+        }
+        return 0;
+    }
+    if op == 6 {
+        let ok = 0;
+        if sp == tlen {
+            ok = 1;
+        }
+        if ok == 0 && (flags & 8) != 0 && re_byte_at(text, sp) == 10 {
+            ok = 1;
+        }
+        if ok == 1 {
+            return re_add_thread(re_obj, text, tlen, sp, flags, nslots, pc + 1, src_slots, src_off, tlist_pc, tlist_slots, visited, gen);
+        }
+        return 0;
+    }
+    if op == 11 {
+        let prev_w = 0;
+        if sp > 0 {
+            prev_w = re_is_word(re_byte_at(text, sp - 1));
+        }
+        let next_w = 0;
+        if sp < tlen {
+            next_w = re_is_word(re_byte_at(text, sp));
+        }
+        let is_b = 0;
+        if prev_w != next_w {
+            is_b = 1;
+        }
+        if (a1 == 0 && is_b == 1) || (a1 == 1 && is_b == 0) {
+            return re_add_thread(re_obj, text, tlen, sp, flags, nslots, pc + 1, src_slots, src_off, tlist_pc, tlist_slots, visited, gen);
+        }
+        return 0;
+    }
+    tlist_pc.append(pc);
+    let ci = 0;
+    while ci < nslots {
+        tlist_slots.append(src_slots[src_off + ci]);
+        ci = ci + 1;
+    }
+    return 0;
+}
+
+fn re_exec(re_obj: list, text: str, anchored: int, start_pos: int) -> list {
+    let cw = re_obj[0];
+    let ngroups = re_obj[1];
+    let flags = re_obj[2];
+    let cls_base = 3 + cw;
+    let n_insts = cw / 3;
+    let nslots = ngroups * 2;
+    let tlen = len(text);
+    let icase = flags & 2;
+    let dotall = flags & 16;
+
+    let visited = [];
+    let vi = 0;
+    while vi < n_insts {
+        visited.append(0);
+        vi = vi + 1;
+    }
+    let init_slots = [];
+    let si = 0;
+    while si < nslots {
+        init_slots.append(-1);
+        si = si + 1;
+    }
+    let best_slots = [];
+    let bi = 0;
+    while bi < nslots {
+        best_slots.append(-1);
+        bi = bi + 1;
+    }
+
+    let clist_pc = [];
+    let clist_slots = [];
+    let nlist_pc = [];
+    let nlist_slots = [];
+    let gen = 1;
+    let has_match = 0;
+
+    let sp = start_pos;
+    while sp <= tlen {
+        if has_match == 0 {
+            if anchored == 0 || sp == start_pos {
+                re_add_thread(re_obj, text, tlen, sp, flags, nslots, 0, init_slots, 0, clist_pc, clist_slots, visited, gen);
+            }
+        }
+        if len(clist_pc) == 0 {
+            break;
+        }
+        gen = gen + 1;
+        while len(nlist_pc) > 0 {
+            nlist_pc.pop();
+        }
+        while len(nlist_slots) > 0 {
+            nlist_slots.pop();
+        }
+        let ch = -1;
+        if sp < tlen {
+            ch = re_byte_at(text, sp);
+        }
+        let ti = 0;
+        let tcnt = len(clist_pc);
+        while ti < tcnt {
+            let pc = clist_pc[ti];
+            let soff = ti * nslots;
+            let op = re_obj[3 + pc * 3];
+            let a1 = re_obj[3 + pc * 3 + 1];
+            if op == 10 {
+                let ki = 0;
+                while ki < nslots {
+                    best_slots[ki] = clist_slots[soff + ki];
+                    ki = ki + 1;
+                }
+                has_match = 1;
+                break;
+            }
+            if sp < tlen {
+                let matched = 0;
+                if op == 1 {
+                    if ch == a1 {
+                        matched = 1;
+                    }
+                    if matched == 0 && icase != 0 && re_to_lower(ch) == re_to_lower(a1) {
+                        matched = 1;
+                    }
+                }
+                if op == 2 {
+                    if dotall != 0 || ch != 10 {
+                        matched = 1;
+                    }
+                }
+                if op == 3 {
+                    matched = re_match_class(re_obj, cls_base, a1, ch, icase);
+                }
+                if op == 4 {
+                    if re_match_class(re_obj, cls_base, a1, ch, icase) == 0 {
+                        matched = 1;
+                    }
+                }
+                if matched == 1 {
+                    re_add_thread(re_obj, text, tlen, sp + 1, flags, nslots, pc + 1, clist_slots, soff, nlist_pc, nlist_slots, visited, gen);
+                }
+            }
+            ti = ti + 1;
+        }
+        while len(clist_pc) > 0 {
+            clist_pc.pop();
+        }
+        while len(clist_slots) > 0 {
+            clist_slots.pop();
+        }
+        let ni = 0;
+        let ncnt = len(nlist_pc);
+        while ni < ncnt {
+            clist_pc.append(nlist_pc[ni]);
+            ni = ni + 1;
+        }
+        let ns_i = 0;
+        let ns_cnt = len(nlist_slots);
+        while ns_i < ns_cnt {
+            clist_slots.append(nlist_slots[ns_i]);
+            ns_i = ns_i + 1;
+        }
+        if sp == tlen {
+            break;
+        }
+        sp = sp + 1;
+    }
+
+    if has_match == 0 {
+        return -581005069656919553;
+    }
+    let m_out = [];
+    m_out.append(text);
+    m_out.append(ngroups);
+    let mi = 0;
+    while mi < nslots {
+        m_out.append(best_slots[mi]);
+        mi = mi + 1;
+    }
+    return m_out;
+}
+
+fn __omni_regex_search(re_obj: list, text: str) -> list {
+    return re_exec(re_obj, text, 0, 0);
+}
+
+fn __omni_regex_match(re_obj: list, text: str) -> list {
+    return re_exec(re_obj, text, 1, 0);
+}
+
+fn __omni_regex_group(m: list, idx: int) -> str {
+    if m == 0 || m is None {
+        return -581005069656919553;
+    }
+    let text = m[0];
+    let ngroups = m[1];
+    if idx < 0 || idx >= ngroups {
+        return -581005069656919553;
+    }
+    let s = m[2 + idx * 2];
+    let e = m[2 + idx * 2 + 1];
+    if s < 0 || e < s {
+        return -581005069656919553;
+    }
+    let s_txt = "" + text;
+    return s_txt[s:e];
+}
+
+fn __omni_regex_groups(m: list) -> list {
+    let out = [];
+    if m == 0 || m is None {
+        return out;
+    }
+    let ngroups = m[1];
+    let i = 1;
+    while i < ngroups {
+        out.append(__omni_regex_group(m, i));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn __omni_regex_sub(re_obj: list, repl: str, text: str) -> str {
+    let out = "";
+    let tlen = len(text);
+    let pos = 0;
+    while pos <= tlen {
+        let m = re_exec(re_obj, text, 0, pos);
+        if m == 0 || m is None {
+            if pos < tlen {
+                out = out + text[pos:tlen];
+            }
+            break;
+        }
+        let ms = m[2];
+        let me = m[3];
+        if ms > pos {
+            out = out + text[pos:ms];
+        }
+        out = out + repl;
+        if me == ms {
+            if ms < tlen {
+                out = out + text[ms:ms + 1];
+            }
+            pos = ms + 1;
+        } else {
+            pos = me;
+        }
+    }
+    return out;
+}

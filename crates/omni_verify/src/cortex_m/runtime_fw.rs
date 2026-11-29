@@ -4059,6 +4059,15 @@ fn emit_collections_and_arenas(
     }
     asm.end_function(base_vma)?;
 
+    // `__omni_slice_append_typed(i8* s=r0, i64 val=r2:r3, i64 kind=[sp])` -> delegates to `__omni_slice_append`
+    asm.begin_function("__omni_slice_append_typed");
+    {
+        asm.emit_push(0, true);
+        asm.emit_bl_sym("__omni_slice_append");
+        asm.emit_pop(0, true);
+    }
+    asm.end_function(base_vma)?;
+
     // `__omni_slice_append(i8* s=r0, i64 val=r2:r3)`
     asm.begin_function("__omni_slice_append");
     {
@@ -5061,6 +5070,9 @@ fn emit_collections_and_arenas(
     for stub_sym in [
         "__omni_thread_join_all",
         "__omni_fiber_join_all",
+        "__omni_slice_set_flags",
+        "__omni_slice_get_kind",
+        "__omni_slice_print_at",
         "__omni_slice_print",
         "_setjmp",
         "__omni_try_push",
@@ -5088,6 +5100,15 @@ fn emit_collections_and_arenas(
         "__omni_str_contains",
         "__omni_str_starts_with",
         "__omni_str_ends_with",
+        "__omni_str_strip",
+        "__omni_str_remove_affix",
+        "__omni_str_rfind",
+        "__omni_str_count",
+        "__omni_str_case_op",
+        "__omni_str_is_class",
+        "__omni_type_name",
+        "__omni_ptr_kind",
+        "__omni_slice_elem_type",
         "__omni_str_find",
         "__omni_str_upper",
         "__omni_str_lower",
@@ -5105,6 +5126,21 @@ fn emit_collections_and_arenas(
         asm.emit_bx(14);
         asm.end_function(base_vma)?;
     }
+
+    // __omni_is_truthy(i64 val -> r0:r1) -> i64 (0 if 0, else 1)
+    asm.begin_function("__omni_is_truthy");
+    let truthy_zero = asm.new_label();
+    asm.emit_orrs(0, 1);
+    asm.emit_cmp_imm8(0, 0);
+    asm.emit_bcond_label_short(Cond::Eq, truthy_zero);
+    asm.emit_movs_imm8(0, 1);
+    asm.emit_movs_imm8(1, 0);
+    asm.emit_bx(14);
+    asm.bind_label(truthy_zero);
+    asm.emit_movs_imm8(0, 0);
+    asm.emit_movs_imm8(1, 0);
+    asm.emit_bx(14);
+    asm.end_function(base_vma)?;
 
     Ok(())
 }

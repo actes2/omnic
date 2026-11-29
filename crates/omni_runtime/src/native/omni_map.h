@@ -36,9 +36,13 @@ typedef struct {
 
 static inline bool __omni_is_map_ptr(const void* ptr) {
     const unsigned char* p = (const unsigned char*)ptr;
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+    if (!p || (uintptr_t)p < 0x100000000000ULL || (uintptr_t)p > 0x00007FFFFFFFFFFFULL) return false;
+#else
     if (!p || (uintptr_t)p < 4096) return false;
 #if UINTPTR_MAX > 0xFFFFFFFFu
     if (((uintptr_t)p >> 48) != 0u) return false;
+#endif
 #endif
     if ((((uintptr_t)p & 7u) != 0u) || p[0] != 0xFF) return false;
     return ((const OmniMap*)ptr)->magic == OMNI_MAP_MAGIC;

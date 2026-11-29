@@ -71,6 +71,14 @@ int64_t __omni_str_find(const char* haystack, const char* needle);
 char* __omni_str_upper(const char* s);
 char* __omni_str_lower(const char* s);
 char* __omni_str_trim(const char* s);
+char* __omni_str_strip(const char* s, const char* chars, int64_t mode);
+char* __omni_str_remove_affix(const char* s, const char* affix, int64_t is_suffix);
+int64_t __omni_str_rfind(const char* haystack, const char* needle);
+int64_t __omni_str_count(const char* haystack, const char* needle);
+char* __omni_str_case_op(const char* s, int64_t op);
+int64_t __omni_str_is_class(const char* s, int64_t cls);
+const char* __omni_type_name(int64_t tag);
+int64_t __omni_ptr_kind(const void* ptr);
 char* __omni_str_replace(const char* s, const char* old_sub, const char* new_sub);
 void* __omni_str_split(const char* s, const char* sep);
 void* __omni_str_to_chars(const char* s);
@@ -127,9 +135,13 @@ typedef struct {
 
 static inline bool __omni_is_closure_ptr(const void* ptr) {
     const unsigned char* p = (const unsigned char*)ptr;
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+    if (!p || (uintptr_t)p < 0x100000000000ULL || (uintptr_t)p > 0x00007FFFFFFFFFFFULL) return false;
+#else
     if (!p || (uintptr_t)p < 4096) return false;
 #if UINTPTR_MAX > 0xFFFFFFFFu
     if (((uintptr_t)p >> 48) != 0u) return false;
+#endif
 #endif
     if ((((uintptr_t)p & 7u) != 0u) || p[0] != 0xFF) return false;
     return ((const OmniClosure*)ptr)->magic == OMNI_CLOSURE_MAGIC;

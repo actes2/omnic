@@ -152,7 +152,7 @@ void __omni_map_set(OmniMap* map, const char* key, int64_t val) {
 }
 
 int64_t __omni_map_get(OmniMap* map, const char* key) {
-    if (!map || !key || map->count == 0) return 0;
+    if (!__omni_is_map_ptr(map) || !key || (uintptr_t)key < 4096 || map->count == 0) return 0;
 
     uint64_t h = fnv1a_hash(key);
     size_t mask = map->capacity - 1;
@@ -171,7 +171,7 @@ int64_t __omni_map_get(OmniMap* map, const char* key) {
 }
 
 bool __omni_map_contains(OmniMap* map, const char* key) {
-    if (!map || !key || map->count == 0) return false;
+    if (!__omni_is_map_ptr(map) || !key || (uintptr_t)key < 4096 || map->count == 0) return false;
 
     uint64_t h = fnv1a_hash(key);
     size_t mask = map->capacity - 1;
@@ -190,7 +190,7 @@ bool __omni_map_contains(OmniMap* map, const char* key) {
 }
 
 void __omni_map_delete(OmniMap* map, const char* key) {
-    if (!map || !key || map->count == 0) return;
+    if (!__omni_is_map_ptr(map) || !key || (uintptr_t)key < 4096 || map->count == 0) return;
 
     uint64_t h = fnv1a_hash(key);
     size_t mask = map->capacity - 1;
@@ -443,12 +443,14 @@ void __omni_map_print_int_val(OmniMap* map, int64_t key) {
 void* __omni_map_keys(OmniMap* map) {
     size_t cap = (__omni_is_map_ptr(map) && map->count > 0) ? map->count : 4;
     OmniSlice* sl = __omni_slice_create(cap);
-    if (!sl || !__omni_is_map_ptr(map)) return sl;
+    if (!sl) return sl;
+    __omni_slice_set_flags(sl, OMNI_SLICE_FLAG_STR_ELEMS);
+    if (!__omni_is_map_ptr(map)) return sl;
     for (size_t i = 0; i < map->capacity; i++) {
         if (map->buckets[i].occupied && !map->buckets[i].deleted && map->buckets[i].key) {
             const char* k = map->buckets[i].key;
             if (k[0] == '\x01' && k[1] == 'i' && k[2] == ':') k += 3;
-            __omni_slice_append(sl, (int64_t)(uintptr_t)strdup(k));
+            __omni_slice_append_typed(sl, (int64_t)(uintptr_t)strdup(k), OMNI_SLICE_KIND_STR);
         }
     }
     return sl;
@@ -460,7 +462,13 @@ void* __omni_map_values(OmniMap* map) {
     if (!sl || !__omni_is_map_ptr(map)) return sl;
     for (size_t i = 0; i < map->capacity; i++) {
         if (map->buckets[i].occupied && !map->buckets[i].deleted && map->buckets[i].key) {
-            __omni_slice_append(sl, map->buckets[i].val);
+            uint8_t vk = map->buckets[i].val_kind;
+            int64_t sk = OMNI_SLICE_KIND_INT;
+            if (vk == OMNI_MAP_VAL_STR) sk = OMNI_SLICE_KIND_STR;
+            else if (vk == OMNI_MAP_VAL_FLOAT) sk = OMNI_SLICE_KIND_F64;
+            else if (vk == OMNI_MAP_VAL_NULL) sk = OMNI_SLICE_KIND_NULL;
+            else if (vk == OMNI_MAP_VAL_SLICE || vk == OMNI_MAP_VAL_MAP) sk = OMNI_SLICE_KIND_PTR;
+            __omni_slice_append_typed(sl, map->buckets[i].val, sk);
         }
     }
     return sl;
@@ -493,4 +501,13 @@ int64_t __omni_map_pop(OmniMap* map, const char* key, int64_t default_val) {
     int64_t v = b->val;
     __omni_map_delete(map, key);
     return v;
+}
+
+OmniMap* __omni_map_copy(OmniMap* src) {
+    size_t cap = (__omni_is_map_ptr(src) && src->capacity > 8) ? src->capacity : 8;
+    OmniMap* dst = __omni_map_create(cap);
+    if (__omni_is_map_ptr(src)) {
+        __omni_map_update(dst, src);
+    }
+    return dst;
 }
