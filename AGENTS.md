@@ -179,3 +179,25 @@ When adding a new class of polyglot idioms that the LLM mid-layer should synthes
 - [ ] Zero real credentials/secrets in tracked files or examples; no `.uf2`/`.elf`/`.gguf` binaries staged.
 - [ ] If `cyw43_ws_stack.omni` changed, `cyw43_ws_ir.ll` was regenerated and verified via `test_cyw43439_*`.
 - [ ] If `runtime_fw.rs` changed, cold-boot ordering and SRAM scratch invariants pass `test_pll_sys_clock_init_*` and `test_usb_cdc_acm_*`.
+
+---
+
+## 8. Multi-Platform Standalone Release Builds (`--features full-build`)
+
+**CRITICAL**: Release binaries distributed on GitHub Releases MUST be compiled with **`--features full-build`** so `models/omni-coder.gguf` is embedded directly into each standalone executable (`.incbin` / MSVC fallback) — end-users should be able to drop a single `omnic` binary anywhere with zero external model files required.
+
+### Standard Release Matrix (`cargo zigbuild`)
+Build all 5 targets into `dist/v<X.Y.Z>/` (gitignored):
+```bash
+cargo zigbuild --release --features full-build --bin omnic --target x86_64-unknown-linux-gnu.2.31
+cargo zigbuild --release --features full-build --bin omnic --target aarch64-unknown-linux-gnu.2.31
+cargo zigbuild --release --features full-build --bin omnic --target x86_64-pc-windows-gnu
+cargo zigbuild --release --features full-build --bin omnic --target aarch64-apple-darwin
+cargo zigbuild --release --features full-build --bin omnic --target x86_64-apple-darwin
+```
+
+### Release Verification & Publishing Checklist
+1. **Standalone Smoke Test**: Run `dist/v<X.Y.Z>/omnic-v<X.Y.Z>-linux-x86_64` from `/tmp` (no `models/` directory in CWD) with `:infer RandomNumberGenerator.GetInt32(5, 6)` to prove embedded weights load and synthesize cleanly.
+2. **Checksums**: Generate `dist/v<X.Y.Z>/SHA256SUMS.txt` covering all 5 binaries + standalone `omni-coder.gguf`.
+3. **Version Bump**: Update `Cargo.toml` (`[workspace.package] version`), `README.md`, and `models/README.md` (size + SHA-256 + release download URL), commit, and push annotated tag `v<X.Y.Z>`.
+4. **GitHub Release Upload**: Create/update the release via GitHub REST API using the PAT in `~/github_token` (never echo/log the token) and attach all 5 embedded standalone binaries, `omni-coder.gguf`, and `SHA256SUMS.txt`.
