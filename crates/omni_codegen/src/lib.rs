@@ -1197,9 +1197,11 @@ impl<'a> CodeGenerator<'a> {
                     forwarded_kwargs.push(fw.trim().to_string());
                     continue;
                 }
-                // Capture `*slice_expr` for `*args` forwarding
-                if let Some(sv) = trimmed_a.strip_prefix('*') {
-                    if !sv.starts_with('*') && varargs_idx.is_some() {
+                // Capture `*slice_expr` or `...slice_expr` for `*args` forwarding
+                if let Some(sv) = trimmed_a.strip_prefix("...").or_else(|| {
+                    trimmed_a.strip_prefix('*').filter(|s| !s.starts_with('*'))
+                }) {
+                    if varargs_idx.is_some() {
                         forwarded_varargs.push(sv.trim().to_string());
                         continue;
                     }
@@ -1531,21 +1533,6 @@ impl<'a> CodeGenerator<'a> {
         let pdefs_opt = scope_tree
             .method_param_defs
             .get(&(def_cls.to_string(), method.to_string()));
-        let mut arg_regs = self.eval_call_args_with_defaults(
-            raw_args,
-            pdefs_opt,
-            m_arity,
-            ir,
-            scope_tree,
-            string_constants,
-            temp_counter,
-        );
-        arg_regs.truncate(m_arity);
-        let fmt_args = arg_regs
-            .iter()
-            .map(|r| format!("i64 {}", r))
-            .collect::<Vec<_>>()
-            .join(", ");
 
         let is_ctor_or_ctx = matches!(method, "__init__" | "new" | "default" | "__enter__" | "__exit__");
         let base_ret = scope_tree
@@ -1553,7 +1540,7 @@ impl<'a> CodeGenerator<'a> {
             .get(&(def_cls.to_string(), method.to_string()))
             .cloned();
 
-        let mut poly_cases: Vec<(u64, String, Option<IrType>)> = Vec::new();
+        let mut poly_cases: Vec<(u64, String, Option<IrType>, usize)> = Vec::new();
         let mut distinct_defs: HashSet<String> = HashSet::new();
         let is_numeric_ir = |r: &Option<IrType>| matches!(r, None | Some(IrType::I64 | IrType::I32 | IrType::F64));
         let mut any_f64_arm = matches!(base_ret, Some(IrType::F64));
@@ -1565,26 +1552,52 @@ impl<'a> CodeGenerator<'a> {
                     .method_defining_class
                     .get(&(cname.clone(), method.to_string()))
                 {
-                    if scope_tree.method_abi_arity(impl_def, method) == m_arity {
-                        let impl_ret = scope_tree
-                            .method_return_types
-                            .get(&(impl_def.clone(), method.to_string()))
-                            .cloned();
-                        if static_receiver_cls.is_none()
-                            || impl_ret == base_ret
-                            || (is_numeric_ir(&impl_ret) && is_numeric_ir(&base_ret))
-                            || (!matches!(impl_ret, Some(IrType::F64)) && !matches!(base_ret, Some(IrType::F64)))
-                        {
-                            if matches!(impl_ret, Some(IrType::F64)) {
-                                any_f64_arm = true;
-                            }
-                            distinct_defs.insert(impl_def.clone());
-                            poly_cases.push((tid, impl_def.clone(), impl_ret));
+                    let impl_arity = scope_tree.method_abi_arity(impl_def, method);
+                    let impl_ret = scope_tree
+                        .method_return_types
+                        .get(&(impl_def.clone(), method.to_string()))
+                        .cloned();
+                    if static_receiver_cls.is_none()
+                        || impl_ret == base_ret
+                        || (is_numeric_ir(&impl_ret) && is_numeric_ir(&base_ret))
+                        || (!matches!(impl_ret, Some(IrType::F64)) && !matches!(base_ret, Some(IrType::F64)))
+                    {
+                        if matches!(impl_ret, Some(IrType::F64)) {
+                            any_f64_arm = true;
                         }
+                        distinct_defs.insert(impl_def.clone());
+                        poly_cases.push((tid, impl_def.clone(), impl_ret, impl_arity));
                     }
                 }
             }
         }
+
+        let vd_arity = if distinct_defs.len() >= 2 {
+            poly_cases
+                .iter()
+                .map(|(_, _, _, a)| *a)
+                .max()
+                .unwrap_or(m_arity)
+                .max(m_arity)
+        } else {
+            m_arity
+        };
+
+        let mut arg_regs = self.eval_call_args_with_defaults(
+            raw_args,
+            pdefs_opt,
+            vd_arity,
+            ir,
+            scope_tree,
+            string_constants,
+            temp_counter,
+        );
+        arg_regs.truncate(vd_arity);
+        let fmt_args = arg_regs
+            .iter()
+            .map(|r| format!("i64 {}", r))
+            .collect::<Vec<_>>()
+            .join(", ");
 
         let eff_ret = if distinct_defs.len() >= 2 && any_f64_arm {
             Some(IrType::F64)
@@ -1595,13 +1608,9 @@ impl<'a> CodeGenerator<'a> {
         let target_sym = if distinct_defs.len() >= 2 {
             let f64_tag = if matches!(eff_ret, Some(IrType::F64)) { "_f64" } else { "" };
             let dyn_tag = if static_receiver_cls.is_none() { "_dyn" } else { "" };
-            let vd_sym = format!("__omni_vdispatch_{}_{}_{}{}{}", def_cls, method, m_arity, f64_tag, dyn_tag);
+            let vd_sym = format!("__omni_vdispatch_{}_{}_{}{}{}", def_cls, method, vd_arity, f64_tag, dyn_tag);
             if !self.vdispatch_emitted.borrow().contains_key(&vd_sym) {
-                let param_sig = (0..m_arity)
-                    .map(|i| format!("i64 %a{}", i))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let fwd_args = (0..m_arity)
+                let param_sig = (0..vd_arity)
                     .map(|i| format!("i64 %a{}", i))
                     .collect::<Vec<_>>()
                     .join(", ");
@@ -1609,34 +1618,42 @@ impl<'a> CodeGenerator<'a> {
                     "define i64 @{}(i8* %self_raw, {}) {{\nentry:\n  %tid = call i64 @__omni_obj_get_type(i8* %self_raw)\n  switch i64 %tid, label %vd_default [\n",
                     vd_sym, param_sig
                 );
-                for (tid, _, _) in &poly_cases {
+                for (tid, _, _, _) in &poly_cases {
                     vd_ir.push_str(&format!("    i64 {}, label %vd_case_{}\n", tid, tid));
                 }
                 vd_ir.push_str("  ]\n");
-                for (tid, impl_def, impl_ret) in &poly_cases {
+                for (tid, impl_def, impl_ret, impl_arity) in &poly_cases {
+                    let case_fwd = (0..*impl_arity)
+                        .map(|i| format!("i64 %a{}", i))
+                        .collect::<Vec<_>>()
+                        .join(", ");
                     if matches!(eff_ret, Some(IrType::F64)) && !matches!(impl_ret, Some(IrType::F64)) {
                         vd_ir.push_str(&format!(
                             "vd_case_{0}:\n  %r_{0} = call i64 @__omni_method_{1}_{2}(i8* %self_raw, {3})\n  %rf_{0} = sitofp i64 %r_{0} to double\n  %rb_{0} = bitcast double %rf_{0} to i64\n  ret i64 %rb_{0}\n",
-                            tid, impl_def, method, fwd_args
+                            tid, impl_def, method, case_fwd
                         ));
                     } else {
                         vd_ir.push_str(&format!(
                             "vd_case_{0}:\n  %r_{0} = call i64 @__omni_method_{1}_{2}(i8* %self_raw, {3})\n  ret i64 %r_{0}\n",
-                            tid, impl_def, method, fwd_args
+                            tid, impl_def, method, case_fwd
                         ));
                     }
                 }
+                let def_fwd = (0..m_arity)
+                    .map(|i| format!("i64 %a{}", i))
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 if static_receiver_cls.is_none() {
                     vd_ir.push_str("vd_default:\n  ret i64 0\n}\n\n");
                 } else if matches!(eff_ret, Some(IrType::F64)) && !matches!(base_ret, Some(IrType::F64)) {
                     vd_ir.push_str(&format!(
                         "vd_default:\n  %r_def = call i64 @__omni_method_{0}_{1}(i8* %self_raw, {2})\n  %rf_def = sitofp i64 %r_def to double\n  %rb_def = bitcast double %rf_def to i64\n  ret i64 %rb_def\n}}\n\n",
-                        def_cls, method, fwd_args
+                        def_cls, method, def_fwd
                     ));
                 } else {
                     vd_ir.push_str(&format!(
                         "vd_default:\n  %r_def = call i64 @__omni_method_{}_{}(i8* %self_raw, {})\n  ret i64 %r_def\n}}\n\n",
-                        def_cls, method, fwd_args
+                        def_cls, method, def_fwd
                     ));
                 }
                 self.vdispatch_emitted.borrow_mut().insert(vd_sym.clone(), vd_ir);
@@ -5564,6 +5581,171 @@ impl<'a> CodeGenerator<'a> {
     }
 
     /// Evaluates an expression into a first-class 64-bit `TypedValue` (`I64`, `F64`, `Ptr`, `StructPtr`, `I32`, `I1`).
+    /// Splits a top-level Python walrus assignment expression `lhs := rhs` where `lhs` is a valid identifier.
+    fn split_walrus_expr(expr: &str) -> Option<(&str, &str)> {
+        let bytes = expr.as_bytes();
+        let mut depth = 0i32;
+        let mut in_sq = false;
+        let mut in_dq = false;
+        let mut esc = false;
+        let mut i = 0;
+        while i + 1 < bytes.len() {
+            let b = bytes[i];
+            if esc { esc = false; i += 1; continue; }
+            if b == b'\\' && (in_sq || in_dq) { esc = true; i += 1; continue; }
+            if b == b'\'' && !in_dq { in_sq = !in_sq; i += 1; continue; }
+            if b == b'"' && !in_sq { in_dq = !in_dq; i += 1; continue; }
+            if !in_sq && !in_dq {
+                match b {
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' | b']' | b'}' => depth -= 1,
+                    b':' if depth == 0 && bytes[i + 1] == b'=' => {
+                        let lhs = expr[..i].trim();
+                        let rhs = expr[i + 2..].trim();
+                        if !lhs.is_empty()
+                            && !rhs.is_empty()
+                            && lhs.chars().all(|c| c.is_alphanumeric() || c == '_')
+                            && lhs.chars().next().map(|c| c.is_alphabetic() || c == '_').unwrap_or(false)
+                        {
+                            return Some((lhs, rhs));
+                        }
+                        return None;
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Pre-declares any unbound walrus assignment targets (`(name := expr)`) inside a condition expression
+    /// so `eval_typed` can store into them and loop/branch bodies can read them.
+    fn predeclare_walrus_targets(
+        &self,
+        expr: &str,
+        ir: &mut String,
+        scope_tree: &mut ScopeTree,
+        temp_counter: &mut usize,
+    ) {
+        let bytes = expr.as_bytes();
+        let mut in_sq = false;
+        let mut in_dq = false;
+        let mut esc = false;
+        let mut i = 0;
+        while i + 1 < bytes.len() {
+            let b = bytes[i];
+            if esc { esc = false; i += 1; continue; }
+            if b == b'\\' && (in_sq || in_dq) { esc = true; i += 1; continue; }
+            if b == b'\'' && !in_dq { in_sq = !in_sq; i += 1; continue; }
+            if b == b'"' && !in_sq { in_dq = !in_dq; i += 1; continue; }
+            if !in_sq && !in_dq && b == b':' && bytes[i + 1] == b'=' {
+                let mut end = i;
+                while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+                    end -= 1;
+                }
+                let mut start = end;
+                while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+                    start -= 1;
+                }
+                if start < end {
+                    let ident = &expr[start..end];
+                    if ident.chars().next().map(|c| c.is_alphabetic() || c == '_').unwrap_or(false)
+                        && scope_tree.resolve(ident).is_none()
+                    {
+                        // Extract RHS slice up to the enclosing `)` (if inside `(x := rhs)`) or end of expr
+                        let rhs_start = i + 2;
+                        let mut rhs_end = bytes.len();
+                        let mut d = 0i32;
+                        let mut r_sq = false;
+                        let mut r_dq = false;
+                        let mut r_esc = false;
+                        for j in rhs_start..bytes.len() {
+                            let c = bytes[j];
+                            if r_esc { r_esc = false; continue; }
+                            if c == b'\\' && (r_sq || r_dq) { r_esc = true; continue; }
+                            if c == b'\'' && !r_dq { r_sq = !r_sq; continue; }
+                            if c == b'"' && !r_sq { r_dq = !r_dq; continue; }
+                            if !r_sq && !r_dq {
+                                match c {
+                                    b'(' | b'[' | b'{' => d += 1,
+                                    b')' | b']' | b'}' => {
+                                        if d == 0 {
+                                            rhs_end = j;
+                                            break;
+                                        }
+                                        d -= 1;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        let rhs_s = expr[rhs_start..rhs_end].trim();
+                        let inferred_hint = {
+                            let clean_new = rhs_s.strip_prefix("new ").map(|s| s.trim()).unwrap_or(rhs_s);
+                            let callee_head = clean_new.split('(').next().unwrap_or("").trim();
+                            let tail_cls = callee_head.rsplit(&['.', ':'][..]).next().unwrap_or(callee_head);
+                            if clean_new.contains('(') && scope_tree.class_fields.contains_key(tail_cls) {
+                                format!("%struct.{}*", tail_cls)
+                            } else if clean_new.contains('(') {
+                                if let Some(rt) = scope_tree.fn_return_types.get(callee_head) {
+                                    match rt {
+                                        IrType::StructPtr(c) => format!("%struct.{}*", c),
+                                        IrType::F64 => "double".to_string(),
+                                        IrType::Ptr => "i8*".to_string(),
+                                        _ => "i64".to_string(),
+                                    }
+                                } else if Self::is_string_expr(rhs_s, scope_tree) {
+                                    "i8* (string)".to_string()
+                                } else {
+                                    "i64".to_string()
+                                }
+                            } else if Self::is_string_expr(rhs_s, scope_tree) {
+                                "i8* (string)".to_string()
+                            } else if parse_polyglot_f64(rhs_s).is_some() {
+                                "double".to_string()
+                            } else if let Some(b) = scope_tree.resolve(rhs_s) {
+                                if b.type_hint.starts_with("%struct.") || b.type_hint.starts_with("i8*") || is_float_type_hint(&b.type_hint) {
+                                    b.type_hint.clone()
+                                } else {
+                                    "i64".to_string()
+                                }
+                            } else {
+                                "i64".to_string()
+                            }
+                        };
+                        let slot = format!("%walrus_{}_{}", ident, *temp_counter);
+                        *temp_counter += 1;
+                        if inferred_hint.starts_with("%struct.") {
+                            ir.push_str(&format!(
+                                "  {} = alloca {}\n  store {} null, {}* {}\n",
+                                slot, inferred_hint, inferred_hint, inferred_hint, slot
+                            ));
+                        } else if inferred_hint.starts_with("i8*") {
+                            ir.push_str(&format!("  {} = alloca i8*\n  store i8* null, i8** {}\n", slot, slot));
+                        } else if inferred_hint == "double" {
+                            ir.push_str(&format!("  {} = alloca double\n  store double 0x0000000000000000, double* {}\n", slot, slot));
+                        } else {
+                            ir.push_str(&format!("  {} = alloca i64\n  store i64 0, i64* {}\n", slot, slot));
+                        }
+                        scope_tree.insert(
+                            ident.to_string(),
+                            SymbolBinding {
+                                name: ident.to_string(),
+                                llvm_ptr: slot,
+                                type_hint: inferred_hint,
+                                is_scoped: false,
+                            },
+                        );
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            i += 1;
+        }
+    }
+
     pub fn eval_typed(
         &self,
         expr: &str,
@@ -5573,6 +5755,70 @@ impl<'a> CodeGenerator<'a> {
         temp_counter: &mut usize,
     ) -> TypedValue {
         let trimmed = expr.trim();
+        if let Some((lhs, rhs)) = Self::split_walrus_expr(trimmed) {
+            let tv = self.eval_typed(rhs, ir, scope_tree, string_constants, temp_counter);
+            if let Some(b) = scope_tree.resolve(lhs) {
+                if b.type_hint == "i64" {
+                    let v64 = self.coerce_to_raw_i64_bits(tv.clone(), ir, temp_counter);
+                    ir.push_str(&format!("  store i64 {}, i64* {}\n", v64, b.llvm_ptr));
+                } else if b.type_hint == "i32" {
+                    let v32 = self.coerce_to_i32(tv.clone(), ir, temp_counter);
+                    ir.push_str(&format!("  store i32 {}, i32* {}\n", v32, b.llvm_ptr));
+                } else if b.type_hint == "i1" {
+                    let v64 = self.coerce_to_raw_i64_bits(tv.clone(), ir, temp_counter);
+                    let tr = format!("%walrus_tr_{}", *temp_counter);
+                    let b1 = format!("%walrus_b1_{}", *temp_counter);
+                    *temp_counter += 1;
+                    ir.push_str(&format!(
+                        "  {} = call i64 @__omni_is_truthy(i64 {})\n  {} = icmp ne i64 {}, 0\n  store i1 {}, i1* {}\n",
+                        tr, v64, b1, tr, b1, b.llvm_ptr
+                    ));
+                } else if is_float_type_hint(&b.type_hint) {
+                    let vf = self.coerce_to_f64(tv.clone(), ir, temp_counter);
+                    ir.push_str(&format!("  store double {}, double* {}\n", vf, b.llvm_ptr));
+                } else if b.type_hint.starts_with("i8*") {
+                    let vp = if tv.ty == IrType::I64 {
+                        let is_n = format!("%walrus_np1_{}", *temp_counter);
+                        let is_u = format!("%walrus_np2_{}", *temp_counter);
+                        let is_nu = format!("%walrus_np_{}", *temp_counter);
+                        let raw_p = format!("%walrus_i2p_{}", *temp_counter);
+                        let sel_p = format!("%walrus_selp_{}", *temp_counter);
+                        *temp_counter += 1;
+                        ir.push_str(&format!(
+                            "  {} = icmp eq i64 {}, {}\n  {} = icmp eq i64 {}, {}\n  {} = or i1 {}, {}\n  {} = inttoptr i64 {} to i8*\n  {} = select i1 {}, i8* null, i8* {}\n",
+                            is_n, tv.reg, OMNI_NULL_SENTINEL, is_u, tv.reg, OMNI_UNSET_SENTINEL, is_nu, is_n, is_u, raw_p, tv.reg, sel_p, is_nu, raw_p
+                        ));
+                        sel_p
+                    } else {
+                        self.coerce_to_ptr(tv.clone(), ir, temp_counter)
+                    };
+                    ir.push_str(&format!("  store i8* {}, i8** {}\n", vp, b.llvm_ptr));
+                } else if b.type_hint.starts_with("%struct.") {
+                    let vp = if tv.ty == IrType::I64 {
+                        let is_n = format!("%walrus_sn1_{}", *temp_counter);
+                        let is_u = format!("%walrus_sn2_{}", *temp_counter);
+                        let is_nu = format!("%walrus_sn_{}", *temp_counter);
+                        let raw_p = format!("%walrus_si2p_{}", *temp_counter);
+                        let sel_p = format!("%walrus_sselp_{}", *temp_counter);
+                        *temp_counter += 1;
+                        ir.push_str(&format!(
+                            "  {} = icmp eq i64 {}, {}\n  {} = icmp eq i64 {}, {}\n  {} = or i1 {}, {}\n  {} = inttoptr i64 {} to i8*\n  {} = select i1 {}, i8* null, i8* {}\n",
+                            is_n, tv.reg, OMNI_NULL_SENTINEL, is_u, tv.reg, OMNI_UNSET_SENTINEL, is_nu, is_n, is_u, raw_p, tv.reg, sel_p, is_nu, raw_p
+                        ));
+                        sel_p
+                    } else {
+                        self.coerce_to_ptr(tv.clone(), ir, temp_counter)
+                    };
+                    let bc = format!("%walrus_bc_{}", *temp_counter);
+                    *temp_counter += 1;
+                    ir.push_str(&format!(
+                        "  {} = bitcast i8* {} to {}\n  store {} {}, {}* {}\n",
+                        bc, vp, b.type_hint, b.type_hint, bc, b.type_hint, b.llvm_ptr
+                    ));
+                }
+            }
+            return tv;
+        }
         if trimmed.starts_with('(') && trimmed.ends_with(')') {
             let mut depth = 0i32;
             let mut wraps_all = true;
@@ -6487,7 +6733,7 @@ impl<'a> CodeGenerator<'a> {
                                 return TypedValue { reg: res, ty: IrType::I64 };
                             }
                         }
-                        "+" => {
+                        "+" | "..." => {
                             return self.eval_typed(inner_s, ir, scope_tree, string_constants, temp_counter);
                         }
                         _ => {}
@@ -6505,6 +6751,19 @@ impl<'a> CodeGenerator<'a> {
                     *temp_counter += 1;
                     ir.push_str(&format!("  {} = call i8* @__omni_slice_create(i64 {})\n", slice_res, cap));
                     for elem in &elems {
+                        if let ExprAst::Unary { ref op, ref rhs } = elem.node {
+                            if op == "..." {
+                                let src_tv = self.eval_typed(rhs.slice(trimmed), ir, scope_tree, string_constants, temp_counter);
+                                let src_p = self.coerce_to_ptr(src_tv, ir, temp_counter);
+                                let sp_id = *temp_counter;
+                                *temp_counter += 1;
+                                ir.push_str(&format!(
+                                    "  %sp_pk_{0} = call i64 @__omni_ptr_kind(i8* {1})\n  %sp_issl_{0} = icmp eq i64 %sp_pk_{0}, 1\n  br i1 %sp_issl_{0}, label %sp_init_{0}, label %sp_done_{0}\nsp_init_{0}:\n  %sp_len_{0} = call i64 @__omni_slice_len(i8* {1})\n  %sp_idx_{0} = alloca i64\n  store i64 0, i64* %sp_idx_{0}\n  br label %sp_cond_{0}\nsp_cond_{0}:\n  %sp_i_{0} = load i64, i64* %sp_idx_{0}\n  %sp_ok_{0} = icmp slt i64 %sp_i_{0}, %sp_len_{0}\n  br i1 %sp_ok_{0}, label %sp_body_{0}, label %sp_done_{0}\nsp_body_{0}:\n  %sp_v_{0} = call i64 @__omni_slice_get(i8* {1}, i64 %sp_i_{0})\n  %sp_k_{0} = call i64 @__omni_slice_get_kind(i8* {1}, i64 %sp_i_{0})\n  call void @__omni_slice_append_typed(i8* {2}, i64 %sp_v_{0}, i64 %sp_k_{0})\n  %sp_ni_{0} = add i64 %sp_i_{0}, 1\n  store i64 %sp_ni_{0}, i64* %sp_idx_{0}\n  br label %sp_cond_{0}\nsp_done_{0}:\n",
+                                    sp_id, src_p, slice_res
+                                ));
+                                continue;
+                            }
+                        }
                         let es = elem.slice(trimmed);
                         let etv = self.eval_typed(es, ir, scope_tree, string_constants, temp_counter);
                         let etag = Self::infer_elem_tag_from_expr(es, &etv.ty, scope_tree);
@@ -6693,7 +6952,7 @@ impl<'a> CodeGenerator<'a> {
                         }
                     }
                 }
-                ExprAst::Slice { ref target, ref start, ref end, ref step } => {
+                ExprAst::Slice { ref target, ref start, ref end, ref step, inclusive } => {
                     let target_s = target.slice(trimmed);
                     let (st_val, has_st) = if let Some(ref s_box) = start {
                         let tv = self.eval_typed(s_box.slice(trimmed), ir, scope_tree, string_constants, temp_counter);
@@ -6703,9 +6962,22 @@ impl<'a> CodeGenerator<'a> {
                     };
                     let (en_val, has_en) = if let Some(ref e_box) = end {
                         let tv = self.eval_typed(e_box.slice(trimmed), ir, scope_tree, string_constants, temp_counter);
-                        (self.coerce_to_i64(tv, ir, temp_counter), "1")
+                        let raw_e = self.coerce_to_i64(tv, ir, temp_counter);
+                        if inclusive {
+                            let is_neg1 = format!("%slice_inc_n1_{}", *temp_counter);
+                            let inc_e = format!("%slice_inc_end_{}", *temp_counter);
+                            let eff_has = format!("%slice_inc_has_{}", *temp_counter);
+                            *temp_counter += 1;
+                            ir.push_str(&format!(
+                                "  {} = icmp eq i64 {}, -1\n  {} = add i64 {}, 1\n  {} = select i1 {}, i64 0, i64 1\n",
+                                is_neg1, raw_e, inc_e, raw_e, eff_has, is_neg1
+                            ));
+                            (inc_e, eff_has)
+                        } else {
+                            (raw_e, "1".to_string())
+                        }
                     } else {
-                        ("0".to_string(), "0")
+                        ("0".to_string(), "0".to_string())
                     };
                     let step_val = if let Some(ref stp_box) = step {
                         let tv = self.eval_typed(stp_box.slice(trimmed), ir, scope_tree, string_constants, temp_counter);
@@ -8286,8 +8558,11 @@ impl<'a> CodeGenerator<'a> {
                                     } else {
                                         None
                                     }
-                                } else if !scope_tree.known_functions.contains(method)
-                                    && scope_tree.module_globals.contains_key(rec)
+                                } else if scope_tree.module_globals.contains_key(rec)
+                                    && !scope_tree.valid_extmod_prefixes.contains(rec)
+                                    && (!scope_tree.known_functions.contains(method)
+                                        || scope_tree.method_defining_class.keys().any(|(_, m)| m == method)
+                                        || matches!(method, "get" | "keys" | "values" | "pop" | "setdefault" | "copy" | "append" | "push" | "extend" | "lower" | "upper" | "strip" | "lstrip" | "rstrip" | "trim" | "trimStart" | "trimEnd" | "trim_start" | "trim_end" | "startswith" | "endswith" | "encode" | "decode" | "partition" | "rpartition" | "split" | "replace" | "isascii" | "is_ascii" | "isdigit" | "isnumeric" | "isdecimal" | "isalpha" | "isalnum" | "isspace" | "islower" | "isupper" | "find" | "indexOf"))
                                 {
                                     let glob_sym = &scope_tree.module_globals[rec];
                                     let ld64 = format!("%glob_inst64_{}", *temp_counter);
@@ -8325,7 +8600,7 @@ impl<'a> CodeGenerator<'a> {
                                     // checks `@__omni_ptr_kind(raw_inst)` at runtime.
                                     let is_dyn_map_method = matches!(method, "get" | "keys" | "values" | "pop" | "setdefault" | "copy");
                                     let is_dyn_slice_method = matches!(method, "append" | "push" | "pop" | "copy" | "extend");
-                                    let is_dyn_str_method = matches!(method, "lower" | "upper" | "strip" | "lstrip" | "rstrip" | "trim" | "trimStart" | "trimEnd" | "trim_start" | "trim_end" | "startswith" | "endswith" | "encode" | "decode" | "partition" | "rpartition" | "split" | "replace" | "isascii" | "is_ascii" | "find" | "indexOf");
+                                    let is_dyn_str_method = matches!(method, "lower" | "upper" | "strip" | "lstrip" | "rstrip" | "trim" | "trimStart" | "trimEnd" | "trim_start" | "trim_end" | "startswith" | "endswith" | "encode" | "decode" | "partition" | "rpartition" | "split" | "replace" | "isascii" | "is_ascii" | "isdigit" | "isnumeric" | "isdecimal" | "isalpha" | "isalnum" | "isspace" | "islower" | "isupper" | "find" | "indexOf");
                                     if is_dyn_map_method || is_dyn_slice_method || is_dyn_str_method || !matching_defs.is_empty() {
                                         let dm_id = *temp_counter;
                                         *temp_counter += 1;
@@ -8602,6 +8877,22 @@ impl<'a> CodeGenerator<'a> {
                                                     ir.push_str(&format!(
                                                         "  {} = call i64 @__omni_str_isascii(i8* {})\n  store i64 {}, i64* {}\n  br label %{}\n\n",
                                                         ar, raw_inst, ar, res_slot, lbl_done
+                                                    ));
+                                                }
+                                                "isdigit" | "isnumeric" | "isdecimal" | "isalpha" | "isalnum" | "isspace" | "islower" | "isupper" => {
+                                                    let cls = match method {
+                                                        "isdigit" | "isnumeric" | "isdecimal" => 0,
+                                                        "isalpha" => 1,
+                                                        "isalnum" => 2,
+                                                        "isspace" => 3,
+                                                        "islower" => 4,
+                                                        _ => 5,
+                                                    };
+                                                    let ar = format!("%dynm_cls_{}", *temp_counter);
+                                                    *temp_counter += 1;
+                                                    ir.push_str(&format!(
+                                                        "  {} = call i64 @__omni_str_is_class(i8* {}, i64 {})\n  store i64 {}, i64* {}\n  br label %{}\n\n",
+                                                        ar, raw_inst, cls, ar, res_slot, lbl_done
                                                     ));
                                                 }
                                                 _ => {
@@ -12067,6 +12358,7 @@ impl<'a> CodeGenerator<'a> {
                     let else_lbl = format!("if_else_{}", id);
                     let merge_lbl = format!("if_merge_{}", id);
 
+                    self.predeclare_walrus_targets(condition, ir, scope_tree, temp_counter);
                     let cond_var = self.eval_cond(condition, ir, scope_tree, string_constants, temp_counter);
 
                     if else_branch.is_some() {
@@ -12160,6 +12452,7 @@ impl<'a> CodeGenerator<'a> {
                     let body_lbl = format!("while_body_{}", id);
                     let exit_lbl = format!("while_exit_{}", id);
 
+                    self.predeclare_walrus_targets(condition, ir, scope_tree, temp_counter);
                     ir.push_str(&format!("  br label %{}\n\n", cond_lbl));
                     ir.push_str(&format!("{}:\n", cond_lbl));
 
@@ -12966,14 +13259,20 @@ impl<'a> CodeGenerator<'a> {
                         continue;
                     }
 
-                    let (start_val, limit_expr) = if let Some((s, e)) = count.split_once("..") {
+                    let (start_val, limit_expr, is_inclusive_range) = if let Some((s, e)) = count.split_once("..=") {
                         let s_clean = s.trim();
                         let e_clean = e.trim();
                         let stv = self.eval_typed(s_clean, ir, scope_tree, string_constants, temp_counter);
                         let s_val = self.coerce_to_i64(stv, ir, temp_counter);
-                        (s_val, e_clean)
+                        (s_val, e_clean, true)
+                    } else if let Some((s, e)) = count.split_once("..") {
+                        let s_clean = s.trim();
+                        let e_clean = e.trim();
+                        let stv = self.eval_typed(s_clean, ir, scope_tree, string_constants, temp_counter);
+                        let s_val = self.coerce_to_i64(stv, ir, temp_counter);
+                        (s_val, e_clean, false)
                     } else {
-                        ("0".to_string(), count.as_str())
+                        ("0".to_string(), count.as_str(), false)
                     };
 
                     let idx_ptr = format!("%var_{}_{}", var, *temp_counter);
@@ -13001,9 +13300,10 @@ impl<'a> CodeGenerator<'a> {
                     let ltv = self.eval_typed(limit_expr, ir, scope_tree, string_constants, temp_counter);
                     let count_limit = self.coerce_to_i64(ltv, ir, temp_counter);
                     let cmp_var = format!("%cmp_{}", id);
+                    let cmp_pred = if is_inclusive_range { "sle" } else { "slt" };
                     ir.push_str(&format!(
-                        "  {} = icmp slt i64 {}, {}\n",
-                        cmp_var, curr_val, count_limit
+                        "  {} = icmp {} i64 {}, {}\n",
+                        cmp_var, cmp_pred, curr_val, count_limit
                     ));
                     ir.push_str(&format!(
                         "  br i1 {}, label %{}, label %{}\n\n",
@@ -13811,6 +14111,17 @@ impl<'a> CodeGenerator<'a> {
                     } else {
                         for elem in elements {
                             let elem_trim = elem.trim();
+                            if let Some(spread_src) = elem_trim.strip_prefix("...") {
+                                let src_tv = self.eval_typed(spread_src.trim(), ir, scope_tree, string_constants, temp_counter);
+                                let src_p = self.coerce_to_ptr(src_tv, ir, temp_counter);
+                                let sp_id = *temp_counter;
+                                *temp_counter += 1;
+                                ir.push_str(&format!(
+                                    "  %sp_pk_{0} = call i64 @__omni_ptr_kind(i8* {1})\n  %sp_issl_{0} = icmp eq i64 %sp_pk_{0}, 1\n  br i1 %sp_issl_{0}, label %sp_init_{0}, label %sp_done_{0}\nsp_init_{0}:\n  %sp_len_{0} = call i64 @__omni_slice_len(i8* {1})\n  %sp_idx_{0} = alloca i64\n  store i64 0, i64* %sp_idx_{0}\n  br label %sp_cond_{0}\nsp_cond_{0}:\n  %sp_i_{0} = load i64, i64* %sp_idx_{0}\n  %sp_ok_{0} = icmp slt i64 %sp_i_{0}, %sp_len_{0}\n  br i1 %sp_ok_{0}, label %sp_body_{0}, label %sp_done_{0}\nsp_body_{0}:\n  %sp_v_{0} = call i64 @__omni_slice_get(i8* {1}, i64 %sp_i_{0})\n  %sp_k_{0} = call i64 @__omni_slice_get_kind(i8* {1}, i64 %sp_i_{0})\n  call void @__omni_slice_append_typed(i8* {2}, i64 %sp_v_{0}, i64 %sp_k_{0})\n  %sp_ni_{0} = add i64 %sp_i_{0}, 1\n  store i64 %sp_ni_{0}, i64* %sp_idx_{0}\n  br label %sp_cond_{0}\nsp_done_{0}:\n",
+                                    sp_id, src_p, slice_res
+                                ));
+                                continue;
+                            }
                             let elem_tv = self.eval_typed(elem_trim, ir, scope_tree, string_constants, temp_counter);
                             let etag = Self::infer_elem_tag_from_expr(elem_trim, &elem_tv.ty, scope_tree);
                             let ekind: i64 = if is_null_literal(elem_trim) || elem_tv.reg == "null" {
@@ -18206,7 +18517,15 @@ done:\n\
                     ));
                 } else if sym == "dict" {
                     missing_omni_stubs.push(
-                        "define weak i64 @dict(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5) {\nentry:\n  %u = icmp eq i64 %a0, -581005069656919554\n  %z = icmp eq i64 %a0, 0\n  %empty = or i1 %u, %z\n  br i1 %empty, label %mk, label %pass\nmk:\n  %m = call i8* @__omni_map_create()\n  call void @__omni_c_return_ptr(i8* %m)\n  %mp = ptrtoint i8* %m to i64\n  ret i64 %mp\npass:\n  ret i64 %a0\n}\n\n".to_string()
+                        "define weak i64 @dict(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5) {\nentry:\n  %u = icmp eq i64 %a0, -581005069656919554\n  %z = icmp eq i64 %a0, 0\n  %empty = or i1 %u, %z\n  br i1 %empty, label %mk, label %pass\nmk:\n  %m = call i8* @__omni_map_create(i64 16)\n  call void @__omni_c_return_ptr(i8* %m)\n  %mp = ptrtoint i8* %m to i64\n  ret i64 %mp\npass:\n  ret i64 %a0\n}\n\n".to_string()
+                    );
+                } else if sym == "all" {
+                    missing_omni_stubs.push(
+                        "define weak i64 @all(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5) {\nentry:\n  %idx = alloca i64\n  store i64 0, i64* %idx\n  %p = inttoptr i64 %a0 to i8*\n  %pk = call i64 @__omni_ptr_kind(i8* %p)\n  %is_sl = icmp eq i64 %pk, 1\n  br i1 %is_sl, label %sl_init, label %scalar\nsl_init:\n  %len = call i64 @__omni_slice_len(i8* %p)\n  br label %loop\nloop:\n  %i = load i64, i64* %idx\n  %done = icmp sge i64 %i, %len\n  br i1 %done, label %ret_true, label %body\nbody:\n  %v = call i64 @__omni_slice_get(i8* %p, i64 %i)\n  %vt = call i64 @__omni_is_truthy(i64 %v)\n  %f = icmp eq i64 %vt, 0\n  br i1 %f, label %ret_false, label %next\nnext:\n  %ni = add i64 %i, 1\n  store i64 %ni, i64* %idx\n  br label %loop\nscalar:\n  %st = call i64 @__omni_is_truthy(i64 %a0)\n  ret i64 %st\nret_true:\n  ret i64 1\nret_false:\n  ret i64 0\n}\n\n".to_string()
+                    );
+                } else if sym == "any" {
+                    missing_omni_stubs.push(
+                        "define weak i64 @any(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5) {\nentry:\n  %idx = alloca i64\n  store i64 0, i64* %idx\n  %p = inttoptr i64 %a0 to i8*\n  %pk = call i64 @__omni_ptr_kind(i8* %p)\n  %is_sl = icmp eq i64 %pk, 1\n  br i1 %is_sl, label %sl_init, label %scalar\nsl_init:\n  %len = call i64 @__omni_slice_len(i8* %p)\n  br label %loop\nloop:\n  %i = load i64, i64* %idx\n  %done = icmp sge i64 %i, %len\n  br i1 %done, label %ret_false, label %body\nbody:\n  %v = call i64 @__omni_slice_get(i8* %p, i64 %i)\n  %vt = call i64 @__omni_is_truthy(i64 %v)\n  %t = icmp ne i64 %vt, 0\n  br i1 %t, label %ret_true, label %next\nnext:\n  %ni = add i64 %i, 1\n  store i64 %ni, i64* %idx\n  br label %loop\nscalar:\n  %st = call i64 @__omni_is_truthy(i64 %a0)\n  ret i64 %st\nret_true:\n  ret i64 1\nret_false:\n  ret i64 0\n}\n\n".to_string()
                     );
                 } else if let Some(c_proto) = import_chain.iter().find_map(|imp| {
                     imp.strip_prefix("__OMNI_C_SYM__:")

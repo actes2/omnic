@@ -11,6 +11,7 @@ OmniScript lowers directly to **LLVM IR**, native ELF/Mach-O/PE executables, and
 
 ____
 #### Check out our latest [major release here (`v0.5.0`)!](https://github.com/actes2/omnic/releases/tag/v0.5.0)
+#### Check out all the acceptable grammars here: [Formal EBNF Grammar (`docs/GRAMMAR_EBNF.md`)](docs/GRAMMAR_EBNF.md) | [Cortex-M & CYW43439 Syscalls (`docs/CORTEX_M_SYSCALLS.md`)](docs/CORTEX_M_SYSCALLS.md)
 ____
 
 ## What is OmniScript?

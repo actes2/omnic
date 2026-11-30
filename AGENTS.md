@@ -35,8 +35,8 @@ Specifically:
 | Crate | Path | Responsibility |
 | :--- | :--- | :--- |
 | `omni_cli` | `crates/omni_cli/src/main.rs` | `omnic` CLI (`build`, `run`, `repl`, `install`, `synth-dataset`), `--platform auto` inference from HAL imports, cache orchestration. |
-| `omni_parser` | `crates/omni_parser/src/lib.rs` | Polyglot indentation/brace canonicalizer, recursive-descent + Pratt parser, `ExternFnDef` (`extern fn`, `extern "C" { ... }`, `declare fn`). |
-| `omni_preamble` | `crates/omni_preamble/src/lib.rs` | Multi-ecosystem dependency driller (Python, Node, Rust, Go, C/C++, Java, C# `.NET BCL`, Lua, Zig), `oenv` virtual envs, `pioasm` assembler, virtual HAL preludes (`PICO_HAL_BASE_PRELUDE`, `PICO_HAL_FULL_PRELUDE`). |
+| `omni_parser` | `crates/omni_parser/src/lib.rs` | Polyglot indentation/brace canonicalizer, recursive-descent + Pratt parser, `ExternFnDef` (`extern fn`, `extern "C" { ... }`, `declare fn`). Formal EBNF grammar reference: `docs/GRAMMAR_EBNF.md`. |
+| `omni_preamble` | `crates/omni_preamble/src/lib.rs` | Multi-ecosystem dependency driller (Python, Node, Rust, Go, C/C++, Java, C# `.NET BCL`, Lua, Zig), `oenv` virtual envs, `pioasm` assembler, virtual HAL preludes (`PICO_HAL_BASE_PRELUDE`, `PICO_HAL_FULL_PRELUDE`). Cortex-M / CYW43439 syscall reference: `docs/CORTEX_M_SYSCALLS.md`. |
 | `omni_codegen` | `crates/omni_codegen/src/lib.rs` | Generic SSA IR generator, `ScopeTree`, Perceus RC, `emit_extern_fn_call`, `synthesize_unresolved_expr`, fail-closed `[OMNIC SEMANTIC ERROR]` checks. **Must remain 100% free of hardcoded hardware/board symbols.** |
 | `omni_engine` | `crates/omni_engine/src/lib.rs`, `dataset_generator.rs` | In-process Candle GGUF inference engine, `<omni_ir_task>` + `<platform_abi>` prompt builder, IR self-repair loop, and Clang-verified 24-family synthetic dataset generator. |
 | `omni_runtime` | `crates/omni_runtime/` | Desktop C runtime shim (`x86_64` / `aarch64` Linux, macOS, Windows) implementing `@__omni_print_*`, `@__omni_input`, strings, slices, maps, fibers, channels, Perceus RC. |
@@ -174,6 +174,7 @@ When adding a new class of polyglot idioms that the LLM mid-layer should synthes
 
 ## 7. Pre-Commit / PR Checklist
 - [ ] **No hardcoded hardware/board/framework names in `crates/omni_codegen/src/lib.rs`** (outside `#[cfg(test)]`).
+- [ ] **Formal EBNF Grammar & Cortex-M Syscall Sync**: Any parser, canonicalizer, operator precedence, or semantic ABI change is reflected in `docs/GRAMMAR_EBNF.md`, and any Pico / Cortex-M / CYW43439 HAL prelude or syscall ABI change is reflected in `docs/CORTEX_M_SYSCALLS.md` (strictly as-implemented only — no speculative/future-dated sections).
 - [ ] **Follows existing standardized format** we work in giant files for a reason, there's little to no-abstraction; this is intentional for various reasons
 - [ ] `cargo test --release -p omni_parser --lib && cargo test --release -p omni_preamble --lib && cargo test --release -p omni_codegen --lib && cargo test --release -p omni_engine --lib && cargo test --release -p omni_verify --lib` all pass.
 - [ ] Zero real credentials/secrets in tracked files or examples; no `.uf2`/`.elf`/`.gguf` binaries staged.

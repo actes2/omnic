@@ -2386,7 +2386,19 @@ impl OmniParser {
 
             // 4.5. Split top-level semicolon-separated statements on a single line (`a = 1; b = 2`)
             // when `;` occurs at `()[]{}` depth 0 outside quotes and line is not a `for` header.
-            if line_str.contains(';') && !line_str.starts_with("for ") && !line_str.starts_with("for(") {
+            let is_ctrl_init_header = (line_str.starts_with("if ")
+                || line_str.starts_with("if(")
+                || line_str.starts_with("elif ")
+                || line_str.starts_with("elif(")
+                || line_str.starts_with("elsif ")
+                || line_str.starts_with("else if ")
+                || line_str.starts_with("else if("))
+                && (line_str.contains('{') || line_str.contains(':'));
+            if line_str.contains(';')
+                && !line_str.starts_with("for ")
+                && !line_str.starts_with("for(")
+                && !is_ctrl_init_header
+            {
                 let mut semi_parts = Vec::new();
                 let mut seg_start = 0usize;
                 let mut pd = 0isize;
@@ -2477,6 +2489,8 @@ impl OmniParser {
             // Ensure we do NOT match inside string literals like print("what if now") or list comprehensions `[x for x in y if ...]`
             if !line_str.starts_with("if ")
                 && !line_str.starts_with("if(")
+                && !line_str.starts_with("else if ")
+                && !line_str.starts_with("else if(")
                 && !line_str.contains('"')
                 && !line_str.contains('\'')
                 && !line_str.contains(" else ")
@@ -2535,7 +2549,7 @@ impl OmniParser {
                         ']' => b_d -= 1,
                         '{' => c_d += 1,
                         '}' => c_d -= 1,
-                        ':' if p_d == 0 && b_d == 0 && c_d == 0 => {
+                        ':' if p_d == 0 && b_d == 0 && c_d == 0 && line_str.as_bytes().get(ci + 1) != Some(&b'=') => {
                             found = Some(ci);
                             break;
                         }
@@ -4357,9 +4371,20 @@ impl OmniParser {
                 continue;
             }
 
-            // 1. If statement with optional elif/else
+            // 1. If statement with optional Go init-clause (`if x := f(); x > 0 {`) and elif/else
             if let Some(caps) = self.if_re.captures(text) {
-                let condition = Self::unwrap_outer_balanced_parens(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
+                let raw_cond = Self::unwrap_outer_balanced_parens(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
+                let cond_parts = Self::split_respecting_quotes(&raw_cond, ';');
+                let condition = if cond_parts.len() == 2
+                    && !cond_parts[0].trim().is_empty()
+                    && !cond_parts[1].trim().is_empty()
+                {
+                    let init_stmts = self.parse_block(&[(indent, cond_parts[0].trim().to_string())], fn_name, mem_norm);
+                    stmts.extend(init_stmts);
+                    cond_parts[1].trim().to_string()
+                } else {
+                    raw_cond
+                };
 
                 let (then_branch, mut next_i) = self.consume_indented_block(lines, i + 1, indent, fn_name, mem_norm);
                 let mut else_branch = None;
@@ -4369,16 +4394,27 @@ impl OmniParser {
                 while next_i < lines.len() && lines[next_i].0 == indent {
                     let next_text = lines[next_i].1.trim();
                     if let Some(elif_caps) = self.elif_re.captures(next_text) {
-                        let elif_cond = Self::unwrap_outer_balanced_parens(elif_caps.get(1).map(|m| m.as_str()).unwrap_or(""));
+                        let raw_elif = Self::unwrap_outer_balanced_parens(elif_caps.get(1).map(|m| m.as_str()).unwrap_or(""));
+                        let elif_parts = Self::split_respecting_quotes(&raw_elif, ';');
+                        let (mut elif_block, elif_cond) = if elif_parts.len() == 2
+                            && !elif_parts[0].trim().is_empty()
+                            && !elif_parts[1].trim().is_empty()
+                        {
+                            let init_s = self.parse_block(&[(indent, elif_parts[0].trim().to_string())], fn_name, mem_norm);
+                            (init_s, elif_parts[1].trim().to_string())
+                        } else {
+                            (Vec::new(), raw_elif)
+                        };
                         let (elif_then, after_elif) = self.consume_indented_block(lines, next_i + 1, indent, fn_name, mem_norm);
-                        *current_else = Some(vec![Statement::If {
+                        elif_block.push(Statement::If {
                             condition: elif_cond,
                             then_branch: elif_then,
                             else_branch: None,
-                        }]);
+                        });
+                        *current_else = Some(elif_block);
                         next_i = after_elif;
                         if let Some(ref mut vec) = current_else {
-                            if let Some(Statement::If { ref mut else_branch, .. }) = vec.first_mut() {
+                            if let Some(Statement::If { ref mut else_branch, .. }) = vec.last_mut() {
                                 current_else = else_branch;
                             } else {
                                 break;
@@ -5265,6 +5301,7 @@ pub enum ExprAst {
         start: Option<Box<SpannedExpr>>,
         end: Option<Box<SpannedExpr>>,
         step: Option<Box<SpannedExpr>>,
+        inclusive: bool,
     },
     Call {
         callee: Box<SpannedExpr>,
@@ -5296,6 +5333,7 @@ enum LexTokenKind {
     Comma,
     Colon,
     DotDot,
+    DotDotEq,
     Question,
     Dot,
 }
@@ -5314,7 +5352,7 @@ impl PolyglotLexicon {
     pub fn prefix_rbp(op: &str) -> Option<u8> {
         match op {
             "not" => Some(18),
-            "-" | "+" | "!" | "~" => Some(60),
+            "-" | "+" | "!" | "~" | "..." => Some(60),
             "new" => Some(85),
             _ => None,
         }
@@ -5626,10 +5664,16 @@ fn tokenize_expr(src: &str) -> Result<Vec<LexToken<'_>>, String> {
         // 3-character operators
         if i + 2 < len && src.is_char_boundary(i + 3) {
             let tri = &src[i..i + 3];
-            if matches!(tri, "===" | "!==" | ">>>" | "..." | "..=") {
-                if tri == "..." || tri == "..=" {
-                    return Err(format!("unsupported range/spread token '{}'", tri));
-                }
+            if tri == "..=" {
+                tokens.push(LexToken {
+                    kind: LexTokenKind::DotDotEq,
+                    text: tri,
+                    span: (i, i + 3),
+                });
+                i += 3;
+                continue;
+            }
+            if matches!(tri, "===" | "!==" | ">>>" | "...") {
                 tokens.push(LexToken {
                     kind: LexTokenKind::Op,
                     text: tri,
@@ -6240,7 +6284,7 @@ impl<'a> PrattParser<'a> {
                     }
                     LexTokenKind::LBracket => {
                         self.pos += 1;
-                        let is_sep = |k: &LexTokenKind| matches!(k, LexTokenKind::Colon | LexTokenKind::DotDot);
+                        let is_sep = |k: &LexTokenKind| matches!(k, LexTokenKind::Colon | LexTokenKind::DotDot | LexTokenKind::DotDotEq);
                         let start_expr = if matches!(self.peek().map(|t| &t.kind), Some(k) if is_sep(k)) {
                             None
                         } else {
@@ -6249,6 +6293,7 @@ impl<'a> PrattParser<'a> {
 
                         if matches!(self.peek().map(|t| &t.kind), Some(k) if is_sep(k)) {
                             let sep_kind = self.next()?.kind.clone();
+                            let inclusive = sep_kind == LexTokenKind::DotDotEq;
                             let end_expr = if matches!(
                                 self.peek().map(|t| &t.kind),
                                 Some(LexTokenKind::Colon | LexTokenKind::RBracket)
@@ -6279,6 +6324,7 @@ impl<'a> PrattParser<'a> {
                                     start: start_expr,
                                     end: end_expr,
                                     step: step_expr,
+                                    inclusive,
                                 },
                                 span,
                             };
