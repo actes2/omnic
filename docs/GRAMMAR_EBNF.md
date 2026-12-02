@@ -1,7 +1,7 @@
 # OmniScript Formal Language Grammar & Semantic Specification (EBNF)
 
 > **Notation**: ISO/IEC 14977 **Extended Backus–Naur Form (EBNF)** (Niklaus Wirth, 1977).  
-> **Ground Truth**: Extracted directly from `crates/omni_parser/src/lib.rs`, `crates/omni_preamble/src/lib.rs`, and `crates/omni_codegen/src/lib.rs` as of `omnic v0.5.0`.  
+> **Ground Truth**: Extracted directly from `crates/omni_parser/src/lib.rs`, `crates/omni_preamble/src/lib.rs`, and `crates/omni_codegen/src/lib.rs` as of `omnic v0.5.1`.  
 > **Purpose**: Authoritative, living reference of every syntactic form and semantic lowering contract accepted by `omnic` today — usable by compiler engineers, external tooling (LSPs, highlighters, Tree-sitter grammars, static analyzers), and AI synthesis dataset generators.
 
 ---

@@ -41,11 +41,11 @@ flowchart TD
 
 ## 3. Placement & Download
 
-### Direct Download from Release v0.5.0
+### Direct Download from Release v0.5.1
 To download the compiled model weights into the `models/` directory:
 ```bash
 mkdir -p models
-curl -L -o models/omni-coder.gguf https://github.com/actes2/omnic/releases/download/v0.5.0/omni-coder.gguf
+curl -L -o models/omni-coder.gguf https://github.com/actes2/omnic/releases/download/v0.5.1/omni-coder.gguf
 ```
 
 You can customize the model directory path via the environment variable:
